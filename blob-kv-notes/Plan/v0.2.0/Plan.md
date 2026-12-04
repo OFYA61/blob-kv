@@ -15,7 +15,7 @@
 3. Sort files by their names/IDs
 4. Read records in chronological order
 5. Build the in memory cache
-### Compcation
+### Compaction
 
 With time, we'll have a lot of stale entries which are no longer relevant, e.g.:
 * entries who had multiple `SET` operations
@@ -43,6 +43,12 @@ Hint record format:
 
 When data file becomes immutable or when compaction happens. The hint files must provide a way to reconstruct the existing data files indexes without having to go through every record out there.
 
+### Manifest file
+
+Will contain general information about the database.
+- list of data files with information on each
+- list of hint files with information on each
+- etc. (think of more stuff as implementing)
 ### Testing
 
 - [ ] Restart recovery
