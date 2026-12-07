@@ -1,13 +1,20 @@
-Improve the database engine storage from a single log file to multiple log files with hint files and compaction.
+Improve the database engine storage from a single log file to multiple log files with hint files. This step will be a preface to log compaction and SSTable for keys later down the line to avoid storing the entire DB index in memory in case the DB gets large.
 
+Standardize a data directory structure for the DB
 ### Multiple log files
 
-When a set size limit is reached, mark the previous log file as *constant* and create a new log file. Update the in memory index to keep track of in which file the *value* of a *key* is located at.
-
+When a set size limit is reached, mark the previous log file as *immutable* and create a new log file. Create a hint file which will contain an index of the saved log file. Update the in memory index to keep track of multiple log files.
 ### Hint files
 
-These will contain index information to speed-up startup and recovery. The engine won't have to read the entire log history to get the most up-to-date data.
+These will contain an index of the immutable log files to speed up startup time.
+### Whats out of scope?
+* compaction
+* SSTable for keys
+* manifest file
+* multiple levels of log files
 
-### Manifest file
-
-A file at the top level that contains information about the database and it's files.
+### Implementation details
+* [[Multiple log files]]
+* [[Hint files]]
+* [[DB Engine Modifications]]
+* [[Data directory structure]]
