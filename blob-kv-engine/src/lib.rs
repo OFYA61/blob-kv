@@ -2,4 +2,6 @@ mod engine;
 mod log;
 mod record;
 
-pub use engine::{Engine, EngineDelError, EngineGetError, EngineInitError, EngineSetError};
+pub use engine::{
+    Engine, EngineConfig, EngineDelError, EngineGetError, EngineInitError, EngineSetError,
+};

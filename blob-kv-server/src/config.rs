@@ -4,7 +4,7 @@ use clap::Parser;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 9999;
-const DEFAULT_LOG_FILE: &str = "test.log";
+const DEFAULT_LOG_FILE: &str = "test-data";
 
 #[derive(Debug, Parser)]
 pub struct ServerConfig {
@@ -14,8 +14,8 @@ pub struct ServerConfig {
     #[arg(long, env = "BLOB_KV_SERVER_PORT")]
     port: Option<u16>,
 
-    #[arg(long, env = "BLOB_KV_SERVER_LOG_FILE")]
-    log_file: Option<PathBuf>,
+    #[arg(long, env = "BLOB_KV_SERVER_DATA_DIR")]
+    data_dir: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -31,8 +31,8 @@ impl ServerConfig {
         self.port.unwrap_or(DEFAULT_PORT)
     }
 
-    pub fn log_file(&self) -> &Path {
-        self.log_file
+    pub fn data_dir(&self) -> &Path {
+        self.data_dir
             .as_deref()
             .unwrap_or_else(|| Path::new(DEFAULT_LOG_FILE))
     }
