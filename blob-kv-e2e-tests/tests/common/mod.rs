@@ -746,7 +746,7 @@ fn strip_ansi(input: &str) -> String {
         match chars.next() {
             // CSI sequence: parameters/intermediates followed by a final byte.
             Some('[') => {
-                while let Some(next) = chars.next() {
+                for next in chars.by_ref() {
                     if ('\x40'..='\x7e').contains(&next) {
                         break;
                     }

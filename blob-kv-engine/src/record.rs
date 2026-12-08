@@ -37,12 +37,10 @@ impl Record {
             return Err(RecordCreateError::InvalidKey(key.to_string()));
         }
 
-        let len = RECORD_HEADER_LENGTH
-            + key.bytes().len() as u32
-            + value.bytes().len() as u32
-            + RECORD_CHECKSUM_LENGTH;
+        let len =
+            RECORD_HEADER_LENGTH + key.len() as u32 + value.len() as u32 + RECORD_CHECKSUM_LENGTH;
 
-        if len >= RECORD_MAX_LENGTH {
+        if len == RECORD_MAX_LENGTH {
             return Err(RecordCreateError::SizeLimitExceeded {
                 len,
                 max_len: RECORD_MAX_LENGTH,
@@ -76,11 +74,11 @@ impl Record {
 
         encoding.extend_from_slice(&encoding_len.to_le_bytes());
         encoding.push(RECORD_ENCODING_VERSION);
-        encoding.push(self.op.clone() as u8);
+        encoding.push(self.op as u8);
         encoding.extend_from_slice(&key_len.to_le_bytes());
         encoding.extend_from_slice(&value_len.to_le_bytes());
-        encoding.extend_from_slice(&key_bytes);
-        encoding.extend_from_slice(&value_bytes);
+        encoding.extend_from_slice(key_bytes);
+        encoding.extend_from_slice(value_bytes);
 
         let checksum = CRC.checksum(&encoding);
         encoding.extend_from_slice(&checksum.to_le_bytes());
@@ -94,7 +92,7 @@ impl Record {
             return Err(RecordDecodeError::RecordSizeTooLow(record_len));
         }
 
-        if record_len >= RECORD_MAX_LENGTH {
+        if record_len == RECORD_MAX_LENGTH {
             return Err(RecordDecodeError::RecordSizeTooHigh(record_len));
         }
 
@@ -183,9 +181,9 @@ impl RecordOp {
     }
 }
 
-impl ToString for RecordOp {
-    fn to_string(&self) -> String {
-        format!("{:?}", self)
+impl std::fmt::Display for RecordOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
     }
 }
 
