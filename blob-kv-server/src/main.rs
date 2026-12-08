@@ -27,7 +27,7 @@ async fn main() -> Result<(), ()> {
     let engine = match Engine::init(EngineConfig::builder().log_config(log_config).build()) {
         Ok(engine) => engine,
         Err(err) => {
-            tracing::error!("Failed to initalize engine: {:?}", err);
+            tracing::error!("Failed to initialize engine: {:?}", err);
             return Err(());
         }
     };

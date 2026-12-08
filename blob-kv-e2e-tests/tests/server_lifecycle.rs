@@ -75,7 +75,7 @@ fn a_second_server_cannot_acquire_the_locked_log_file() {
         "unexpected second-server status: {err}"
     );
     assert!(
-        err.stdout().contains("Failed to initalize engine"),
+        err.stdout().contains("Failed to initialize engine"),
         "missing engine initialization error in server stdout: {}",
         err.stdout()
     );

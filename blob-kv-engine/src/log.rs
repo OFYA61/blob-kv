@@ -91,7 +91,7 @@ impl LogManager {
             log_file_names
         );
 
-        // Keep track of the active log separatly
+        // Keep track of the active log seperatly
         let active_log_file_name = match log_file_names.pop() {
             Some(name) => name.clone(),
             None => String::from("000001.log"),

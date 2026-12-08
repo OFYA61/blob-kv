@@ -48,7 +48,7 @@ impl Engine {
             };
         }
 
-        tracing::debug!("Engine initaited");
+        tracing::debug!("Engine initiated");
         Ok(Self { log_manager, index })
     }
 

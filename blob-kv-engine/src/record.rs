@@ -31,7 +31,7 @@ pub struct Record {
 
 impl Record {
     pub fn new(key: &str, value: &str, op: RecordOp) -> Result<Self, RecordCreateError> {
-        tracing::debug!(operation=?op, key, "Record create initaited");
+        tracing::debug!(operation=?op, key, "Record create initiated");
 
         if key.is_empty() {
             return Err(RecordCreateError::InvalidKey(key.to_string()));
@@ -211,11 +211,11 @@ pub enum RecordDecodeError {
         value_len: u32,
         expected: u32,
     },
-    #[error("record size below require minium of {RECORD_MIN_LENGTH}, got '{0}'")]
+    #[error("record size below require minimum of {RECORD_MIN_LENGTH}, got '{0}'")]
     RecordSizeTooLow(u32),
     #[error("record size above allowed maximum of {RECORD_MAX_LENGTH}, got '{0}'")]
     RecordSizeTooHigh(u32),
-    #[error("got invlaid op '{0}'")]
+    #[error("got invalid op '{0}'")]
     InvalidOp(u8),
     #[error("got invalid version '{0}'")]
     InvalidVersion(u8),
