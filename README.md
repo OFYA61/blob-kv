@@ -100,14 +100,6 @@ SET "key with whitespaces" 'value with whitespaces'
 
 Command-line arguments take precedence over environment variables.
 
-The data directory holds the append-only log files:
-
-```text
-data/
-└── logs/
-    └── 000001.log
-```
-
 ## Running tests
 
 ```bash
