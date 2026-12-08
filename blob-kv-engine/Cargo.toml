@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bon = "3.10.3"
 crc = "3.4.0"
 thiserror = "2.0.21"
 tracing = "0.1.44"

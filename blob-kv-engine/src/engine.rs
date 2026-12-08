@@ -1,7 +1,9 @@
-use std::{collections::HashMap, io};
+use std::collections::HashMap;
+
+use bon::Builder;
 
 use crate::{
-    log::{LogManager, LogManagerInitError, RecordScanError},
+    log::{LogConfig, LogFileInitError, LogManager, LogManagerInitError, RecordScanError},
     record::{Record, RecordCreateError, RecordOp},
 };
 
@@ -16,15 +18,9 @@ impl IndexEntry {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Builder)]
 pub struct EngineConfig {
-    data_dir: String,
-}
-
-impl EngineConfig {
-    pub fn new(data_dir: String) -> Self {
-        Self { data_dir }
-    }
+    log_config: LogConfig,
 }
 
 pub struct Engine {
@@ -36,7 +32,9 @@ impl Engine {
     pub fn init(config: EngineConfig) -> Result<Self, EngineInitError> {
         tracing::debug!("Engine initiating {:?}", config);
 
-        let log_manager = LogManager::init(&config.data_dir)?;
+        let EngineConfig { log_config } = config;
+
+        let log_manager = LogManager::init(log_config)?;
         let mut index = HashMap::new();
         let records = log_manager.scan_full()?;
 
@@ -109,7 +107,7 @@ pub enum EngineGetError {
 #[derive(thiserror::Error, Debug)]
 pub enum EngineSetError {
     #[error("failed to append record to log: {0:?}")]
-    LogAppend(#[from] io::Error),
+    LogAppend(#[from] LogFileInitError),
     #[error("failed to create record: {0:?}")]
     RecordCreate(#[from] RecordCreateError),
 }
@@ -117,7 +115,7 @@ pub enum EngineSetError {
 #[derive(thiserror::Error, Debug)]
 pub enum EngineDelError {
     #[error("failed to append record to log: {0:?}")]
-    LogAppend(#[from] io::Error),
+    LogAppend(#[from] LogFileInitError),
     #[error("failed to create record: {0:?}")]
     RecordCreate(#[from] RecordCreateError),
 }
@@ -147,11 +145,17 @@ mod test {
     }
 
     fn create_engine_config(dir: &TempDir) -> EngineConfig {
-        EngineConfig::new(String::from(
-            dir.path()
-                .to_str()
-                .expect("Failed to stringify temp dir path"),
-        ))
+        EngineConfig::builder()
+            .log_config(
+                LogConfig::builder()
+                    .data_dir(String::from(
+                        dir.path()
+                            .to_str()
+                            .expect("Failed to stringify temp dir path"),
+                    ))
+                    .build(),
+            )
+            .build()
     }
 
     fn create_engine(dir: &TempDir) -> Engine {

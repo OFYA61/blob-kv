@@ -96,7 +96,8 @@ SET "key with whitespaces" 'value with whitespaces'
 | --- | --- | --- | --- |
 | `--host` | `BLOB_KV_SERVER_HOST` | Address to bind the server to | `0.0.0.0` |
 | `--port` | `BLOB_KV_SERVER_PORT` | Port to listen on | `9999` |
-| `--data-dir` | `BLOB_KV_SERVER_DATA_DIR` | Path to the database data directory | `test.log` |
+| `--data-dir` | `BLOB_KV_SERVER_DATA_DIR` | Path to the database data directory | `test-data` |
+| `--max-log-file-size` | `BLOB_KV_SERVER_MAX_LOG_FILE_SIZE` | Maximum size of a log file in bytes | `268435456` (256 MiB) |
 
 Command-line arguments take precedence over environment variables.
 

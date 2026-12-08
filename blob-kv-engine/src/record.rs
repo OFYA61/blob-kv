@@ -57,6 +57,13 @@ impl Record {
         })
     }
 
+    pub fn encoded_size(&self) -> u64 {
+        RECORD_HEADER_LENGTH as u64
+            + self.key.len() as u64
+            + self.value.len() as u64
+            + RECORD_CHECKSUM_LENGTH as u64
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let key_bytes = self.key.as_bytes();
         let key_len = key_bytes.len() as u32;
@@ -64,7 +71,7 @@ impl Record {
         let value_bytes = self.value.as_bytes();
         let value_len = value_bytes.len() as u32;
 
-        let encoding_len = RECORD_HEADER_LENGTH + key_len + value_len + RECORD_CHECKSUM_LENGTH;
+        let encoding_len = self.encoded_size() as u32;
         let mut encoding = Vec::with_capacity(encoding_len as usize);
 
         encoding.extend_from_slice(&encoding_len.to_le_bytes());
@@ -173,6 +180,12 @@ impl RecordOp {
             1 => Ok(RecordOp::Del),
             _ => Err(()),
         }
+    }
+}
+
+impl ToString for RecordOp {
+    fn to_string(&self) -> String {
+        format!("{:?}", self)
     }
 }
 
