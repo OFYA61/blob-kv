@@ -4,7 +4,7 @@ use clap::Parser;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 9999;
-const DEFAULT_LOG_FILE: &str = "test.log";
+const DEFAULT_LOG_FILE: &str = "test-data";
 
 #[derive(Debug, Parser)]
 pub struct ServerConfig {
