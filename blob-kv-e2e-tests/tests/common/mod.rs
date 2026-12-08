@@ -29,50 +29,50 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct TestServer {
     child: Option<Child>,
     address: SocketAddr,
-    data_dir: TempDir,
-    log_file: PathBuf,
+    temp_dir: TempDir,
+    data_dir: PathBuf,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
 }
 
 impl TestServer {
     pub fn start() -> Self {
-        let data_dir =
+        let temp_dir =
             TempDir::with_prefix("blob-kv-e2e-tests-").expect("failed to create temp dir");
-        let log_file = data_dir.path().join("store.log");
-        Self::start_with_dir(data_dir, log_file)
+        let data_dir = temp_dir.path().to_path_buf();
+        Self::start_with_dir(temp_dir, data_dir)
     }
 
-    pub fn start_with_log_file(log_file: impl Into<PathBuf>) -> Self {
-        let data_dir =
+    pub fn start_with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        let temp_dir =
             TempDir::with_prefix("blob-kv-e2e-tests-").expect("failed to create temp dir");
-        Self::start_with_dir(data_dir, log_file.into())
+        Self::start_with_dir(temp_dir, data_dir.into())
     }
 
-    pub fn try_start_with_log_file(log_file: impl Into<PathBuf>) -> Result<Self, ServerStartError> {
-        let data_dir = TempDir::with_prefix("blob-kv-e2e-tests-").map_err(ServerStartError::Io)?;
-        let mut server = Self::new(data_dir, log_file.into());
+    pub fn try_start_with_data_dir(data_dir: impl Into<PathBuf>) -> Result<Self, ServerStartError> {
+        let temp_dir = TempDir::with_prefix("blob-kv-e2e-tests-").map_err(ServerStartError::Io)?;
+        let mut server = Self::new(temp_dir, data_dir.into());
         server.launch()?;
         Ok(server)
     }
 
-    fn start_with_dir(data_dir: TempDir, log_file: PathBuf) -> Self {
-        let mut server = Self::new(data_dir, log_file);
+    fn start_with_dir(temp_dir: TempDir, data_dir: PathBuf) -> Self {
+        let mut server = Self::new(temp_dir, data_dir);
         if let Err(err) = server.launch() {
             panic!("failed to start blob-kv-server: {err}");
         }
         server
     }
 
-    fn new(data_dir: TempDir, log_file: PathBuf) -> Self {
-        let stdout_path = data_dir.path().join("server.stdout.log");
-        let stderr_path = data_dir.path().join("server.stderr.log");
+    fn new(temp_dir: TempDir, data_dir: PathBuf) -> Self {
+        let stdout_path = temp_dir.path().join("server.stdout.log");
+        let stderr_path = temp_dir.path().join("server.stderr.log");
 
         Self {
             child: None,
             address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            temp_dir,
             data_dir,
-            log_file,
             stdout_path,
             stderr_path,
         }
@@ -82,12 +82,8 @@ impl TestServer {
         self.address
     }
 
-    pub fn log_file(&self) -> &Path {
-        &self.log_file
-    }
-
     pub fn data_dir(&self) -> &Path {
-        self.data_dir.path()
+        &self.data_dir
     }
 
     pub fn stdout(&self) -> String {
@@ -123,9 +119,9 @@ impl TestServer {
             .arg(self.address.ip().to_string())
             .arg("--port")
             .arg(self.address.port().to_string())
-            .arg("--log-file")
-            .arg(&self.log_file)
-            .current_dir(self.data_dir.path())
+            .arg("--data-dir")
+            .arg(&self.data_dir)
+            .current_dir(self.temp_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))

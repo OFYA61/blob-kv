@@ -64,7 +64,7 @@ fn a_second_server_cannot_acquire_the_locked_log_file() {
 
     client.set("locked", "yes").assert_success();
 
-    let err = match TestServer::try_start_with_log_file(server.log_file()) {
+    let err = match TestServer::try_start_with_data_dir(server.data_dir()) {
         Ok(second) => panic!("second server unexpectedly started on {}", second.address()),
         Err(err) => err,
     };
@@ -94,7 +94,7 @@ fn a_second_server_cannot_acquire_the_locked_log_file() {
     // Once the first server stops, the lock is released and the log can be
     // opened by a new server.
     server.stop();
-    let reopened = TestServer::start_with_log_file(server.log_file());
+    let reopened = TestServer::start_with_data_dir(server.data_dir());
     let client = TestClient::new(reopened.address());
     client
         .get("locked")

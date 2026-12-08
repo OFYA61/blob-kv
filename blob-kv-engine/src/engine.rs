@@ -1,42 +1,65 @@
-use std::{collections::HashMap, io, path::Path};
+use std::{collections::HashMap, io};
 
 use crate::{
-    log::{Log, LogInitError, RecordScanError},
+    log::{LogManager, LogManagerInitError, RecordScanError},
     record::{Record, RecordCreateError, RecordOp},
 };
 
+pub struct IndexEntry {
+    log_index: usize,
+    pos: u64,
+}
+
+impl IndexEntry {
+    pub fn new(log_index: usize, pos: u64) -> Self {
+        Self { log_index, pos }
+    }
+}
+
+#[derive(Debug)]
+pub struct EngineConfig {
+    data_dir: String,
+}
+
+impl EngineConfig {
+    pub fn new(data_dir: String) -> Self {
+        Self { data_dir }
+    }
+}
+
 pub struct Engine {
-    log: Log,
-    index: HashMap<String, u64>,
+    log_manager: LogManager,
+    index: HashMap<String, IndexEntry>,
 }
 
 impl Engine {
-    pub fn init(log_path: impl AsRef<Path>) -> Result<Self, EngineInitError> {
-        tracing::debug!(log_path = log_path.as_ref().to_str(), "Engine initiating");
+    pub fn init(config: EngineConfig) -> Result<Self, EngineInitError> {
+        tracing::debug!("Engine initiating {:?}", config);
 
-        let log = Log::init(&log_path)?;
+        let log_manager = LogManager::init(&config.data_dir)?;
         let mut index = HashMap::new();
-        let records = log.scan_full()?;
+        let records = log_manager.scan_full()?;
 
-        for record_wrap in records {
-            let key = record_wrap.record.key;
-            let pos = record_wrap.pos;
-            match record_wrap.record.op {
-                RecordOp::Set => index.insert(key, pos),
+        for record_index in records {
+            let key = record_index.record.key;
+            let log_index = record_index.log_index;
+            let pos = record_index.pos;
+            match record_index.record.op {
+                RecordOp::Set => index.insert(key, IndexEntry::new(log_index, pos)),
                 RecordOp::Del => index.remove(&key),
             };
         }
 
-        tracing::debug!(log_path = log_path.as_ref().to_str(), "Engine initaited");
-        Ok(Self { log, index })
+        tracing::debug!("Engine initaited");
+        Ok(Self { log_manager, index })
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, EngineGetError> {
         tracing::debug!(key, "Fetching value for key");
         match self.index.get(key) {
             None => Ok(None),
-            Some(pos) => {
-                let record = self.log.scan_record(*pos)?;
+            Some(entry) => {
+                let record = self.log_manager.scan_record(entry.log_index, entry.pos)?;
                 Ok(Some(record.value.clone()))
             }
         }
@@ -46,7 +69,7 @@ impl Engine {
         tracing::debug!(key, "Setting value for key: {}", value);
 
         let record = Record::new(key, value, RecordOp::Set)?;
-        let new_pos = self.log.append(&record)?;
+        let new_pos = self.log_manager.append(&record)?;
         self.index.insert(key.to_string(), new_pos);
 
         tracing::debug!(key, "Set value for key");
@@ -61,7 +84,7 @@ impl Engine {
         }
 
         let del_record = Record::new(key, "", RecordOp::Del)?;
-        self.log.append(&del_record)?;
+        self.log_manager.append(&del_record)?;
         self.index.remove(key);
 
         tracing::debug!(key, "Deleted value for key");
@@ -72,7 +95,7 @@ impl Engine {
 #[derive(thiserror::Error, Debug)]
 pub enum EngineInitError {
     #[error("failed to initialize log: {0:?}")]
-    LogInit(#[from] LogInitError),
+    LogInit(#[from] LogManagerInitError),
     #[error("failed to scan log: {0:?}")]
     LogScan(#[from] RecordScanError),
 }
@@ -108,23 +131,31 @@ mod test {
         path::{Path, PathBuf},
     };
 
-    use crate::record::RecordDecodeError;
+    use crate::{log::LogFileInitError, record::RecordDecodeError};
     use tempfile::{TempDir, tempdir};
 
     use super::*;
 
-    const LOG: &str = "store.log";
+    const LOG: &str = "000001.log";
 
     fn get_dir() -> TempDir {
         tempdir().expect("Failed to create temporary dir")
     }
 
     fn get_log_path(dir: &TempDir) -> PathBuf {
-        dir.path().join(LOG)
+        dir.path().join("logs").join(LOG)
+    }
+
+    fn create_engine_config(dir: &TempDir) -> EngineConfig {
+        EngineConfig::new(String::from(
+            dir.path()
+                .to_str()
+                .expect("Failed to stringify temp dir path"),
+        ))
     }
 
     fn create_engine(dir: &TempDir) -> Engine {
-        Engine::init(get_log_path(dir)).expect("Failed to create engine")
+        Engine::init(create_engine_config(dir)).expect("Failed to create engine")
     }
 
     fn flip_byte(path: &Path, position: u64) {
@@ -221,7 +252,7 @@ mod test {
         let mut engine = create_engine(&dir);
 
         engine.set("hello", "world").expect("Failed to set key");
-        let pos = *engine.index.get("hello").expect("Failed to find key");
+        let pos = engine.index.get("hello").expect("Failed to find key").pos;
         let record_len = Record::new("hello", "world", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
@@ -286,14 +317,13 @@ mod test {
     #[test]
     fn it_persists_values_across_reopen() {
         let dir = get_dir();
-        let path = get_log_path(&dir);
         let mut engine = create_engine(&dir);
 
         engine.set("hello", "world").expect("Failed to set key");
         engine.set("goodbye", "moon").expect("Failed to set key");
         drop(engine);
 
-        let engine = Engine::init(&path).expect("Failed to reopen engine");
+        let engine = Engine::init(create_engine_config(&dir)).expect("Failed to reopen engine");
         let hello = engine.get("hello").expect("Failed to get key");
         let goodbye = engine.get("goodbye").expect("Failed to get key");
         assert_eq!(hello, Some("world".to_string()));
@@ -303,7 +333,6 @@ mod test {
     #[test]
     fn it_persists_overwritten_value_across_reopen() {
         let dir = get_dir();
-        let path = get_log_path(&dir);
         let mut engine = create_engine(&dir);
 
         engine.set("hello", "world").expect("Failed to set key");
@@ -312,7 +341,7 @@ mod test {
             .expect("Failed to overwrite key");
         drop(engine);
 
-        let engine = Engine::init(&path).expect("Failed to reopen engine");
+        let engine = Engine::init(create_engine_config(&dir)).expect("Failed to reopen engine");
         let value = engine.get("hello").expect("Failed to get key");
         assert_eq!(value, Some("mars".to_string()));
     }
@@ -320,7 +349,6 @@ mod test {
     #[test]
     fn it_persists_deletion_across_reopen() {
         let dir = get_dir();
-        let path = get_log_path(&dir);
         let mut engine = create_engine(&dir);
 
         engine.set("hello", "world").expect("Failed to set key");
@@ -328,7 +356,7 @@ mod test {
         assert!(deleted);
         drop(engine);
 
-        let engine = Engine::init(&path).expect("Failed to reopen engine");
+        let engine = Engine::init(create_engine_config(&dir)).expect("Failed to reopen engine");
         let value = engine.get("hello").expect("Failed to get key");
         assert_eq!(value, None);
     }
@@ -356,7 +384,7 @@ mod test {
         engine.set("first", "one").expect("Failed to set key");
         engine.set("second", "two").expect("Failed to set key");
 
-        let first_pos = *engine.index.get("first").expect("Failed to find key");
+        let first_pos = engine.index.get("first").expect("Failed to find key").pos;
         let first_len = Record::new("first", "one", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
@@ -365,7 +393,7 @@ mod test {
 
         flip_byte(&path, first_pos + first_len - 1);
 
-        let result = Engine::init(&path);
+        let result = Engine::init(create_engine_config(&dir));
         assert!(matches!(
             result,
             Err(EngineInitError::LogScan(RecordScanError::DecodingFailures(failures)))
@@ -395,13 +423,14 @@ mod test {
     #[test]
     fn it_fails_to_create_engine_when_log_is_locked() {
         let dir = get_dir();
-        let path = get_log_path(&dir);
-        let engine = Engine::init(&path).expect("Failed to create engine");
+        let engine = Engine::init(create_engine_config(&dir)).expect("Failed to create engine");
 
-        let result = Engine::init(&path);
+        let result = Engine::init(create_engine_config(&dir));
         assert!(matches!(
             result,
-            Err(EngineInitError::LogInit(LogInitError::Lock(_)))
+            Err(EngineInitError::LogInit(
+                LogManagerInitError::LogFileInitError(LogFileInitError::Lock(_))
+            ))
         ));
 
         drop(engine);

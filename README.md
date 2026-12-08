@@ -48,7 +48,7 @@ Open the interactive CLI inside the running container:
 docker compose exec blob-kv blob-kv-cli
 ```
 
-The database is stored in the named volume `blob-kv-data`, so it survives container restarts.
+The database is stored in the `/data` directory inside the container, backed by the named volume `blob-kv-data`, so it survives container restarts.
 
 Stop the container while keeping the database:
 
@@ -66,7 +66,7 @@ docker compose down -v
 
 ```bash
 # Start the server
-cargo run --release -p blob-kv-server
+cargo run --release -p blob-kv-server -- --data-dir ./data
 
 # Start the CLI client
 cargo run --release -p blob-kv-cli
@@ -96,9 +96,17 @@ SET "key with whitespaces" 'value with whitespaces'
 | --- | --- | --- | --- |
 | `--host` | `BLOB_KV_SERVER_HOST` | Address to bind the server to | `0.0.0.0` |
 | `--port` | `BLOB_KV_SERVER_PORT` | Port to listen on | `9999` |
-| `--log-file` | `BLOB_KV_SERVER_LOG_FILE` | Path to the append-only log file | `test.log` |
+| `--data-dir` | `BLOB_KV_SERVER_DATA_DIR` | Path to the database data directory | `test.log` |
 
 Command-line arguments take precedence over environment variables.
+
+The data directory holds the append-only log files:
+
+```text
+data/
+└── logs/
+    └── 000001.log
+```
 
 ## Running tests
 

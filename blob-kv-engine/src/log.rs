@@ -5,7 +5,10 @@ use std::{
     path::Path,
 };
 
-use crate::record::{Record, RecordDecodeError};
+use crate::{
+    engine::IndexEntry,
+    record::{Record, RecordDecodeError},
+};
 
 const HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
 const MAGIC_BYTES: [u8; 8] = [0x52, 0x55, 0x53, 0x54, 0x4B, 0x56, 0x44, 0x42];
@@ -32,18 +35,106 @@ const DEFAULT_HEADER: [u8; HEADER_LENGTH] = {
     header
 };
 
-#[derive(Debug)]
-pub struct Log {
-    file: fs::File,
+pub struct LogManager {
+    active_log: LogFile,
+    inactive_logs: Vec<LogFile>,
+    active_log_index: usize,
 }
 
-impl Log {
-    pub fn init(path: impl AsRef<Path>) -> Result<Self, LogInitError> {
-        let exists = Path::new(path.as_ref()).exists();
+impl LogManager {
+    pub fn init(data_dir: impl AsRef<Path>) -> Result<Self, LogManagerInitError> {
+        fs::create_dir_all(&data_dir)?;
+
+        let log_dir = Path::new(data_dir.as_ref()).join("logs");
+        fs::create_dir_all(&log_dir)?;
+
+        let mut log_file_names: Vec<String> = fs::read_dir(&log_dir)?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                name.len() == 10
+                    && name.to_string_lossy().ends_with(".log")
+                    && name.to_string_lossy()[..6]
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        log_file_names.sort();
+
+        // Keep track of the active log separatly
+        let active_log_file_name = match log_file_names.pop() {
+            Some(name) => name.clone(),
+            None => String::from("000001.log"),
+        };
+        let active_log_index = log_file_names.len();
+
+        let active_log = LogFile::init(&log_dir, &active_log_file_name, false)?;
+        let mut inactive_logs = Vec::with_capacity(log_file_names.len());
+        for file_name in &log_file_names {
+            inactive_logs.push(LogFile::init(&log_dir, file_name, true)?);
+        }
+
+        Ok(Self {
+            active_log,
+            inactive_logs,
+            active_log_index,
+        })
+    }
+
+    pub fn scan_full(&self) -> Result<Vec<RecordIndex>, RecordScanError> {
+        let mut records = Vec::new();
+        for (index, log_file) in self.inactive_logs.iter().enumerate() {
+            let log_records = log_file.scan_full()?;
+            for record_wrap in log_records {
+                let record_index = RecordIndex::from_wrap(record_wrap, index);
+                records.push(record_index);
+            }
+        }
+
+        let log_records = self.active_log.scan_full()?;
+        for record_wrap in log_records {
+            let record_index = RecordIndex::from_wrap(record_wrap, self.active_log_index);
+            records.push(record_index);
+        }
+
+        Ok(records)
+    }
+
+    pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<Record, RecordScanError> {
+        if log_index == self.inactive_logs.len() {
+            return self.active_log.scan_record(pos);
+        }
+
+        match self.inactive_logs.get(log_index) {
+            Some(log_file) => log_file.scan_record(pos),
+            None => Err(RecordScanError::InvalidLogIndex(log_index)),
+        }
+    }
+
+    pub fn append(&mut self, record: &Record) -> Result<IndexEntry, io::Error> {
+        // TODO: check if we need to create a new record file if the file size will exceed the set
+        // upper limit
+        let pos = self.active_log.append(record)?;
+        Ok(IndexEntry::new(self.active_log_index, pos))
+    }
+}
+
+#[derive(Debug)]
+struct LogFile {
+    file: fs::File,
+    read_only: bool,
+}
+
+impl LogFile {
+    fn init(dir: impl AsRef<Path>, name: &str, read_only: bool) -> Result<Self, LogFileInitError> {
+        let path = Path::new(dir.as_ref()).join(name);
+        let exists = path.exists();
+
         let mut file = fs::OpenOptions::new()
-            .create(true)
+            .create(!read_only)
             .read(true)
-            .append(true)
+            .append(!read_only)
             .open(&path)?;
         file.try_lock()?;
 
@@ -52,7 +143,7 @@ impl Log {
             file.read_exact_at(&mut header_buf, 0)?;
 
             if !header_buf[0..8].eq(&MAGIC_BYTES) {
-                return Err(LogInitError::InvalidMagic);
+                return Err(LogFileInitError::InvalidMagic);
             }
 
             let version = u16::from_le_bytes(
@@ -61,34 +152,28 @@ impl Log {
                     .unwrap(),
             );
             if version != VERSION_EXPECTED {
-                return Err(LogInitError::InvalidVersion(version));
+                return Err(LogFileInitError::InvalidVersion(version));
             }
         } else {
             file.write_all(&DEFAULT_HEADER)?;
         }
 
-        tracing::debug!(path = path.as_ref().to_str(), "Log file opened");
-        Ok(Self { file })
+        tracing::debug!(path = path.to_str(), write = !read_only, "Log file opened");
+
+        Ok(Self { file, read_only })
     }
 
-    pub fn append(&mut self, record: &Record) -> io::Result<u64> {
-        tracing::debug!(key = record.key, "Record append initiated");
+    fn append(&mut self, record: &Record) -> io::Result<u64> {
+        assert!(!self.read_only);
 
         let encoding = record.encode();
         let position = self.file.seek(io::SeekFrom::End(0))?;
         self.file.write_all(&encoding)?;
 
-        tracing::debug!(
-            key = record.key,
-            "Record append succeeded at position={}",
-            position
-        );
         Ok(position)
     }
 
-    pub fn scan_full(&self) -> Result<Vec<RecordWrap>, RecordScanError> {
-        tracing::debug!("Full log scan initiated");
-
+    fn scan_full(&self) -> Result<Vec<RecordWrap>, RecordScanError> {
         let file_size = self.file.metadata()?.len();
         let mut offset = HEADER_LENGTH as u64;
         let mut records = Vec::new();
@@ -125,14 +210,11 @@ impl Log {
             return Err(RecordScanError::DecodingFailures(decode_failures));
         }
 
-        tracing::debug!("Full log scan complete");
         Ok(records)
     }
 
-    pub fn scan_record(&self, position: u64) -> Result<Record, RecordScanError> {
-        tracing::debug!(position, "Scanning position");
+    fn scan_record(&self, position: u64) -> Result<Record, RecordScanError> {
         let record = Record::decode(&self.scan_record_bytes(position)?)?;
-        tracing::debug!(position, "Scanned position");
         Ok(record)
     }
 
@@ -149,7 +231,15 @@ impl Log {
 }
 
 #[derive(thiserror::Error, Debug)]
-pub enum LogInitError {
+pub enum LogManagerInitError {
+    #[error(transparent)]
+    LogFileInitError(#[from] LogFileInitError),
+    #[error("io error: {0:?}")]
+    Io(#[from] io::Error),
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum LogFileInitError {
     #[error("io error: {0:?}")]
     Io(#[from] io::Error),
     #[error("lock error: {0:?}")]
@@ -168,6 +258,8 @@ pub enum RecordScanError {
     Decoding(#[from] RecordDecodeError),
     #[error("failed to decode record(s): {0:?}")]
     DecodingFailures(Vec<RecordDecodeFailure>),
+    #[error("invalid log file index: {0:?}")]
+    InvalidLogIndex(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,9 +269,26 @@ pub struct RecordDecodeFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordWrap {
+pub struct RecordIndex {
     pub record: Record,
+    pub log_index: usize,
     pub pos: u64,
+}
+
+impl RecordIndex {
+    fn from_wrap(wrap: RecordWrap, log_index: usize) -> Self {
+        Self {
+            record: wrap.record,
+            log_index,
+            pos: wrap.pos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordWrap {
+    record: Record,
+    pos: u64,
 }
 
 #[cfg(test)]
@@ -187,7 +296,6 @@ mod test {
     use std::{
         assert_matches,
         fs::{File, OpenOptions},
-        path::PathBuf,
     };
 
     use crate::record::{RecordDecodeError, RecordOp};
@@ -195,40 +303,38 @@ mod test {
     use super::*;
     use tempfile::{TempDir, tempdir};
 
-    const LOG: &str = "store.log";
+    const LOG: &str = "000001.log";
 
     fn get_dir() -> TempDir {
         tempdir().expect("Failed to create temporary dir")
     }
 
-    fn create_empty_log(dir: &TempDir) -> PathBuf {
-        let path = dir.path().join(LOG);
-        let mut file = File::create(&path).expect("Failed to create empty log");
+    fn create_empty_log(dir: &TempDir) {
+        let mut file = File::create(dir.path().join(LOG)).expect("Failed to create empty log");
         file.write_all(&DEFAULT_HEADER)
             .expect("Failed to write default header to log");
-        path
     }
 
     #[test]
     fn it_creates_new_log_when_initializing() {
         let dir = get_dir();
         let path = dir.path().join(LOG);
-        let log = Log::init(&path).expect("Failed to create log");
+        let log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
         assert!(path.exists());
 
         drop(log);
-        let _ = Log::init(&path).expect("Failed to reopen log");
+        let _ = LogFile::init(&dir, LOG, true).expect("Failed to reopen log");
     }
 
     #[test]
     fn it_fails_to_initialize_when_log_file_is_locked() {
         let dir = get_dir();
         let path = dir.path().join(LOG);
-        let log = Log::init(&path).expect("Failed to create log");
+        let log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
         assert!(path.exists());
 
-        let result = Log::init(&path);
-        assert_matches!(result, Err(LogInitError::Lock(_)));
+        let result = LogFile::init(&dir, LOG, true);
+        assert_matches!(result, Err(LogFileInitError::Lock(_)));
 
         drop(log);
     }
@@ -236,43 +342,40 @@ mod test {
     #[test]
     fn it_opens_existing_log_when_initializing() {
         let dir = get_dir();
-        let log_path = create_empty_log(&dir);
-        let _ = Log::init(&log_path).expect("Failed to open existing log");
+        create_empty_log(&dir);
+        let _ = LogFile::init(&dir, LOG, true).expect("Failed to open existing log");
     }
 
     #[test]
     fn it_fails_opening_existing_log_with_invalid_magic() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut file = File::create(&path).expect("Failed to create empty log");
+        let mut file = File::create(dir.path().join(LOG)).expect("Failed to create empty log");
         let mut header = DEFAULT_HEADER;
         header[0] = 0xFF;
         file.write_all(&header)
             .expect("Failed to write header to log");
 
-        let result = Log::init(&path);
-        assert_matches!(result, Err(LogInitError::InvalidMagic));
+        let result = LogFile::init(&dir, LOG, true);
+        assert_matches!(result, Err(LogFileInitError::InvalidMagic));
     }
 
     #[test]
     fn it_fails_opening_existing_log_with_invalid_version() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut file = File::create(&path).expect("Failed to create empty log");
+        let mut file = File::create(dir.path().join(LOG)).expect("Failed to create empty log");
         let mut header = DEFAULT_HEADER;
         header[VERSION_BYTES_START] = 0xFF;
         file.write_all(&header)
             .expect("Failed to write header to log");
 
-        let result = Log::init(&path);
-        assert_matches!(result, Err(LogInitError::InvalidVersion(255)));
+        let result = LogFile::init(&dir, LOG, true);
+        assert_matches!(result, Err(LogFileInitError::InvalidVersion(255)));
     }
 
     #[test]
     fn it_appends() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut log = Log::init(&path).expect("Failed to create log");
+        let mut log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
 
         let record = Record::new("hello", "world", RecordOp::Set).unwrap();
 
@@ -285,8 +388,7 @@ mod test {
     #[test]
     fn it_appends_and_retrieves_multiple_records() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut log = Log::init(&path).expect("Failed to create log");
+        let mut log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
 
         let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = Record::new("hello2", "world2", RecordOp::Set).unwrap();
@@ -314,8 +416,7 @@ mod test {
     #[test]
     fn it_scans_multiple_records() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut log = Log::init(&path).expect("Failed to create log");
+        let mut log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
 
         let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = Record::new("hello2", "", RecordOp::Set).unwrap();
@@ -338,8 +439,7 @@ mod test {
     #[test]
     fn it_rejects_invalid_record_positions() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut log = Log::init(&path).expect("Failed to create log");
+        let mut log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
 
         let record = Record::new("hello", "world", RecordOp::Set).unwrap();
         let pos = log.append(&record).expect("Failed to append record");
@@ -351,8 +451,7 @@ mod test {
     #[test]
     fn it_fails_scanning_when_records_are_corrupt() {
         let dir = get_dir();
-        let path = dir.path().join(LOG);
-        let mut log = Log::init(&path).expect("Failed to create log");
+        let mut log = LogFile::init(&dir, LOG, false).expect("Failed to create log");
 
         let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = Record::new("hello2", "", RecordOp::Set).unwrap();
@@ -367,7 +466,7 @@ mod test {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&path)
+            .open(dir.path().join(LOG))
             .expect("Failed to open log file");
 
         let corrupt = |position: u64| {
@@ -383,7 +482,7 @@ mod test {
         corrupt(pos3 + record3.encode().len() as u64 - 1);
         drop(file);
 
-        let log = Log::init(&path).expect("Failed to reopne log");
+        let log = LogFile::init(&dir, LOG, true).expect("Failed to reopne log");
 
         let result = log.scan_full();
         assert_matches!(
