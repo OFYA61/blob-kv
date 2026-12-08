@@ -149,13 +149,23 @@ impl LogManager {
     pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<Record, RecordScanError> {
         tracing::debug!(log_index = log_index, pos = pos, "Scanning record");
         if log_index == self.inactive_logs.len() {
-            tracing::debug!(log_index = log_index, pos = pos, "Record in active log");
+            tracing::debug!(
+                log_index = log_index,
+                pos = pos,
+                log_path = self.active_log.path.to_str(),
+                "Record in active log"
+            );
             return self.active_log.scan_record(pos);
         }
 
         match self.inactive_logs.get(log_index) {
             Some(log_file) => {
-                tracing::debug!(log_index = log_index, pos = pos, "Record in inactive log");
+                tracing::debug!(
+                    log_index = log_index,
+                    pos = pos,
+                    log_path = log_file.path.to_str(),
+                    "Record in inactive log"
+                );
                 log_file.scan_record(pos)
             }
             None => {
@@ -391,7 +401,7 @@ struct RecordWrap {
 }
 
 #[cfg(test)]
-mod test {
+mod test_log_file {
     use std::{
         assert_matches,
         fs::{File, OpenOptions},
@@ -593,5 +603,105 @@ mod test {
                     && failures[1].position == pos3
                     && failures[1].error == RecordDecodeError::ChecksumMismatch
         );
+    }
+}
+
+#[cfg(test)]
+mod test_log_manager {
+    use crate::record::RecordOp;
+
+    use super::*;
+    use tempfile::{TempDir, tempdir};
+
+    fn get_dir() -> TempDir {
+        tempdir().expect("Failed to create temporary dir")
+    }
+
+    fn create_manager(dir: &TempDir, max_log_file_size: u64) -> LogManager {
+        LogManager::init(
+            LogConfig::builder()
+                .data_dir(
+                    dir.path()
+                        .to_str()
+                        .expect("Failed to stringify temp dir path")
+                        .to_string(),
+                )
+                .max_log_file_size(max_log_file_size)
+                .build(),
+        )
+        .expect("Failed to create LogManager")
+    }
+
+    fn create_records() -> Vec<Record> {
+        vec![
+            Record::new("key1", "value1", RecordOp::Set).unwrap(),
+            Record::new("key2", "value2", RecordOp::Set).unwrap(),
+            Record::new("key3", "value3", RecordOp::Set).unwrap(),
+            Record::new("key4", "value4", RecordOp::Set).unwrap(),
+            Record::new("key5", "value5", RecordOp::Set).unwrap(),
+        ]
+    }
+
+    const MAX_LOG_FILE_SIZE: u64 = 100;
+
+    fn expected_locations(records: &[Record]) -> [(usize, u64); 5] {
+        [
+            (0, HEADER_LENGTH as u64),
+            (0, HEADER_LENGTH as u64 + records[0].encoded_size()),
+            (
+                0,
+                HEADER_LENGTH as u64 + records[0].encoded_size() + records[1].encoded_size(),
+            ),
+            (1, HEADER_LENGTH as u64),
+            (1, HEADER_LENGTH as u64 + records[3].encoded_size()),
+        ]
+    }
+
+    #[test]
+    fn it_creates_new_log_files_when_appending_records() {
+        let dir = get_dir();
+        let records = create_records();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        for record in &records {
+            manager.append(record).expect("Failed to append record");
+        }
+
+        let log_dir = dir.path().join("logs");
+        assert!(log_dir.join("000001.log").is_file());
+        assert!(log_dir.join("000002.log").is_file());
+        assert!(!log_dir.join("000003.log").exists());
+
+        let indexed_records = manager.scan_full().expect("Failed to scan records");
+        let expected_locations = expected_locations(&records);
+
+        assert_eq!(indexed_records.len(), records.len());
+        for ((indexed, record), (log_index, pos)) in
+            indexed_records.iter().zip(&records).zip(expected_locations)
+        {
+            assert_eq!(indexed.record, *record);
+            assert_eq!(indexed.log_index, log_index);
+            assert_eq!(indexed.pos, pos);
+        }
+    }
+
+    #[test]
+    fn it_fetches_records_by_log_index_and_pos() {
+        let dir = get_dir();
+        let records = create_records();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        for record in &records {
+            manager.append(record).expect("Failed to append record");
+        }
+
+        let expected_locations = expected_locations(&records);
+
+        for (record, (log_index, pos)) in records.iter().zip(expected_locations) {
+            let fetched = manager
+                .scan_record(log_index, pos)
+                .expect("Failed to scan record");
+            assert_eq!(fetched, *record);
+        }
     }
 }
