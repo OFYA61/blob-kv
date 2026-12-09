@@ -23,8 +23,9 @@ Dependency rules:
 
 ## Engine (`blob-kv-engine`)
 
-- `engine.rs`: `Engine` is a `LogManager` plus a `HashMap<String, IndexEntry>`, where an index entry is a `(log_index, pos)` pair. Public API: `Engine::init`, `get`, `set`, `del`.
-- `log.rs`: `LogManager` holds one active (writable) log file and a list of inactive (read-only) log files. A new log file is created when appending a record would exceed `max_log_file_size`.
+- `engine.rs`: `Engine` is a `LogManager` plus an `IndexManager`. Public API: `Engine::init`, `get`, `set`, `del`.
+- `index.rs`: `IndexManager` wraps a `HashMap<String, IndexEntry>`, where an index entry is a `(log_index, pos)` pair. It exposes `add`, `get` and `del`.
+- `log.rs`: `LogManager` holds one active (writable) log file and a list of inactive (read-only) log files. Each log file knows its own index. A new log file is created when appending a record would exceed `max_log_file_size`, and `generate_index` replays every log file into an `IndexManager`.
 - `record.rs`: `Record` encoding and decoding.
 - Data directory: `<data-dir>/logs/NNNNNN.log` (six digits, starting at `000000.log`). On startup the highest-numbered file becomes the active log and the others are opened read-only.
 - Log file layout: a 16-byte header (8 magic bytes `RUSTKVDB`, 2-byte version, 6 reserved bytes) followed by records.
