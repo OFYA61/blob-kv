@@ -22,6 +22,10 @@ jobs:
           ~/.cargo/git
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
     - uses: actions/checkout@v4
+    - name: Install Clippy
+      run: rustup component add clippy
+    - name: Run clippy in ${{ matrix.BUILD_TARGET }} mode
+      run: cargo clippy --verbose --all-targets --profile ${{ matrix.BUILD_TARGET }} -- -D warnings
     - name: Build in ${{ matrix.BUILD_TARGET }} mode
       run: cargo build --verbose --profile ${{ matrix.BUILD_TARGET }}
     - name: Run tests in ${{ matrix.BUILD_TARGET }} mode

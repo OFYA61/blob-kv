@@ -1,56 +1,31 @@
-use std::{collections::HashMap, io};
+use bon::Builder;
 
 use crate::{
-    log::{LogManager, LogManagerInitError, RecordScanError},
+    index::IndexManager,
+    log::{LogConfig, LogFileInitError, LogManager, LogManagerInitError, RecordScanError},
     record::{Record, RecordCreateError, RecordOp},
 };
 
-pub struct IndexEntry {
-    log_index: usize,
-    pos: u64,
-}
-
-impl IndexEntry {
-    pub fn new(log_index: usize, pos: u64) -> Self {
-        Self { log_index, pos }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Builder)]
 pub struct EngineConfig {
-    data_dir: String,
-}
-
-impl EngineConfig {
-    pub fn new(data_dir: String) -> Self {
-        Self { data_dir }
-    }
+    log_config: LogConfig,
 }
 
 pub struct Engine {
     log_manager: LogManager,
-    index: HashMap<String, IndexEntry>,
+    index: IndexManager,
 }
 
 impl Engine {
     pub fn init(config: EngineConfig) -> Result<Self, EngineInitError> {
         tracing::debug!("Engine initiating {:?}", config);
 
-        let log_manager = LogManager::init(&config.data_dir)?;
-        let mut index = HashMap::new();
-        let records = log_manager.scan_full()?;
+        let EngineConfig { log_config } = config;
 
-        for record_index in records {
-            let key = record_index.record.key;
-            let log_index = record_index.log_index;
-            let pos = record_index.pos;
-            match record_index.record.op {
-                RecordOp::Set => index.insert(key, IndexEntry::new(log_index, pos)),
-                RecordOp::Del => index.remove(&key),
-            };
-        }
+        let log_manager = LogManager::init(log_config)?;
+        let index = log_manager.generate_index()?;
 
-        tracing::debug!("Engine initaited");
+        tracing::debug!("Engine initiated");
         Ok(Self { log_manager, index })
     }
 
@@ -69,8 +44,18 @@ impl Engine {
         tracing::debug!(key, "Setting value for key: {}", value);
 
         let record = Record::new(key, value, RecordOp::Set)?;
-        let new_pos = self.log_manager.append(&record)?;
-        self.index.insert(key.to_string(), new_pos);
+        match self.log_manager.append(&record) {
+            Ok(entry) => self.index.add(key, entry),
+            Err(err) => {
+                tracing::error!(
+                    key,
+                    value,
+                    "Failed to append set entry to log with error '{:?}'",
+                    err
+                );
+                return Err(err.into());
+            }
+        };
 
         tracing::debug!(key, "Set value for key");
         Ok(())
@@ -78,14 +63,25 @@ impl Engine {
 
     pub fn del(&mut self, key: &str) -> Result<bool, EngineDelError> {
         tracing::debug!(key, "Deleting value for key");
-        if !self.index.contains_key(key) {
+
+        let index_record = self.index.del(key);
+        if index_record.is_none() {
             tracing::debug!(key, "Key not present");
             return Ok(false);
         }
 
         let del_record = Record::new(key, "", RecordOp::Del)?;
-        self.log_manager.append(&del_record)?;
-        self.index.remove(key);
+        if let Err(e) = self.log_manager.append(&del_record) {
+            tracing::error!(
+                key,
+                "Failed to append delete record to log, adding key back to index with error '{:?}'",
+                e
+            );
+            if let Some(index_record) = index_record {
+                self.index.add(key, index_record);
+            }
+            return Err(e.into());
+        }
 
         tracing::debug!(key, "Deleted value for key");
         Ok(true)
@@ -109,7 +105,7 @@ pub enum EngineGetError {
 #[derive(thiserror::Error, Debug)]
 pub enum EngineSetError {
     #[error("failed to append record to log: {0:?}")]
-    LogAppend(#[from] io::Error),
+    LogAppend(#[from] LogFileInitError),
     #[error("failed to create record: {0:?}")]
     RecordCreate(#[from] RecordCreateError),
 }
@@ -117,7 +113,7 @@ pub enum EngineSetError {
 #[derive(thiserror::Error, Debug)]
 pub enum EngineDelError {
     #[error("failed to append record to log: {0:?}")]
-    LogAppend(#[from] io::Error),
+    LogAppend(#[from] LogFileInitError),
     #[error("failed to create record: {0:?}")]
     RecordCreate(#[from] RecordCreateError),
 }
@@ -136,7 +132,7 @@ mod test {
 
     use super::*;
 
-    const LOG: &str = "000001.log";
+    const LOG: &str = "000000.log";
 
     fn get_dir() -> TempDir {
         tempdir().expect("Failed to create temporary dir")
@@ -147,11 +143,17 @@ mod test {
     }
 
     fn create_engine_config(dir: &TempDir) -> EngineConfig {
-        EngineConfig::new(String::from(
-            dir.path()
-                .to_str()
-                .expect("Failed to stringify temp dir path"),
-        ))
+        EngineConfig::builder()
+            .log_config(
+                LogConfig::builder()
+                    .data_dir(String::from(
+                        dir.path()
+                            .to_str()
+                            .expect("Failed to stringify temp dir path"),
+                    ))
+                    .build(),
+            )
+            .build()
     }
 
     fn create_engine(dir: &TempDir) -> Engine {

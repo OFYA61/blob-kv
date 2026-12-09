@@ -31,18 +31,16 @@ pub struct Record {
 
 impl Record {
     pub fn new(key: &str, value: &str, op: RecordOp) -> Result<Self, RecordCreateError> {
-        tracing::debug!(operation=?op, key, "Record create initaited");
+        tracing::debug!(operation=?op, key, "Record create initiated");
 
         if key.is_empty() {
             return Err(RecordCreateError::InvalidKey(key.to_string()));
         }
 
-        let len = RECORD_HEADER_LENGTH
-            + key.bytes().len() as u32
-            + value.bytes().len() as u32
-            + RECORD_CHECKSUM_LENGTH;
+        let len =
+            RECORD_HEADER_LENGTH + key.len() as u32 + value.len() as u32 + RECORD_CHECKSUM_LENGTH;
 
-        if len >= RECORD_MAX_LENGTH {
+        if len == RECORD_MAX_LENGTH {
             return Err(RecordCreateError::SizeLimitExceeded {
                 len,
                 max_len: RECORD_MAX_LENGTH,
@@ -57,6 +55,13 @@ impl Record {
         })
     }
 
+    pub fn encoded_size(&self) -> u64 {
+        RECORD_HEADER_LENGTH as u64
+            + self.key.len() as u64
+            + self.value.len() as u64
+            + RECORD_CHECKSUM_LENGTH as u64
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let key_bytes = self.key.as_bytes();
         let key_len = key_bytes.len() as u32;
@@ -64,16 +69,16 @@ impl Record {
         let value_bytes = self.value.as_bytes();
         let value_len = value_bytes.len() as u32;
 
-        let encoding_len = RECORD_HEADER_LENGTH + key_len + value_len + RECORD_CHECKSUM_LENGTH;
+        let encoding_len = self.encoded_size() as u32;
         let mut encoding = Vec::with_capacity(encoding_len as usize);
 
         encoding.extend_from_slice(&encoding_len.to_le_bytes());
         encoding.push(RECORD_ENCODING_VERSION);
-        encoding.push(self.op.clone() as u8);
+        encoding.push(self.op as u8);
         encoding.extend_from_slice(&key_len.to_le_bytes());
         encoding.extend_from_slice(&value_len.to_le_bytes());
-        encoding.extend_from_slice(&key_bytes);
-        encoding.extend_from_slice(&value_bytes);
+        encoding.extend_from_slice(key_bytes);
+        encoding.extend_from_slice(value_bytes);
 
         let checksum = CRC.checksum(&encoding);
         encoding.extend_from_slice(&checksum.to_le_bytes());
@@ -87,10 +92,13 @@ impl Record {
             return Err(RecordDecodeError::RecordSizeTooLow(record_len));
         }
 
-        if record_len >= RECORD_MAX_LENGTH {
+        if record_len == RECORD_MAX_LENGTH {
             return Err(RecordDecodeError::RecordSizeTooHigh(record_len));
         }
 
+        // SAFETY: the minimum record length check above guarantees that every
+        // fixed-size header field can be read. Variable-length fields are
+        // bounds-checked before they are sliced.
         unsafe {
             let mut offset = 0;
 
@@ -176,6 +184,12 @@ impl RecordOp {
     }
 }
 
+impl std::fmt::Display for RecordOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum RecordCreateError {
     #[error("invalid key '{0}'")]
@@ -200,11 +214,11 @@ pub enum RecordDecodeError {
         value_len: u32,
         expected: u32,
     },
-    #[error("record size below require minium of {RECORD_MIN_LENGTH}, got '{0}'")]
+    #[error("record size below allowed minimum of {RECORD_MIN_LENGTH}, got '{0}'")]
     RecordSizeTooLow(u32),
     #[error("record size above allowed maximum of {RECORD_MAX_LENGTH}, got '{0}'")]
     RecordSizeTooHigh(u32),
-    #[error("got invlaid op '{0}'")]
+    #[error("got invalid op '{0}'")]
     InvalidOp(u8),
     #[error("got invalid version '{0}'")]
     InvalidVersion(u8),
