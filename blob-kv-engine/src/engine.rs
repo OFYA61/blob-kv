@@ -134,7 +134,7 @@ mod test {
 
     use super::*;
 
-    const LOG: &str = "000001.log";
+    const LOG: &str = "000000.log";
 
     fn get_dir() -> TempDir {
         tempdir().expect("Failed to create temporary dir")

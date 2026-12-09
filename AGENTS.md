@@ -26,7 +26,7 @@ Dependency rules:
 - `engine.rs`: `Engine` is a `LogManager` plus a `HashMap<String, IndexEntry>`, where an index entry is a `(log_index, pos)` pair. Public API: `Engine::init`, `get`, `set`, `del`.
 - `log.rs`: `LogManager` holds one active (writable) log file and a list of inactive (read-only) log files. A new log file is created when appending a record would exceed `max_log_file_size`.
 - `record.rs`: `Record` encoding and decoding.
-- Data directory: `<data-dir>/logs/NNNNNN.log` (six digits, starting at `000001.log`). On startup the highest-numbered file becomes the active log and the others are opened read-only.
+- Data directory: `<data-dir>/logs/NNNNNN.log` (six digits, starting at `000000.log`). On startup the highest-numbered file becomes the active log and the others are opened read-only.
 - Log file layout: a 16-byte header (8 magic bytes `RUSTKVDB`, 2-byte version, 6 reserved bytes) followed by records.
 - Record layout, with all integers little-endian: length (4) | version (1) | op (1) | key length (4) | value length (4) | key | value | CRC-32 (4).
 - Startup replays every log file to rebuild the index. A single corrupt record (checksum mismatch) fails `Engine::init`, so the server refuses to start.

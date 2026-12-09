@@ -94,7 +94,7 @@ impl LogManager {
         // Keep track of the active log seperatly
         let active_log_file_name = match log_file_names.pop() {
             Some(name) => name.clone(),
-            None => String::from("000001.log"),
+            None => String::from("000000.log"),
         };
         let active_log_index = log_file_names.len();
 
@@ -202,7 +202,7 @@ impl LogManager {
             self.active_log_index += 1;
             let log_path = PathBuf::from(&self.config.data_dir)
                 .join("logs")
-                .join(format!("{:06}.log", self.active_log_index + 1));
+                .join(format!("{:06}.log", self.active_log_index));
             tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
             self.active_log = LogFile::init(PathBuf::from(&log_path), false)?;
             tracing::info!(log_path = log_path.to_str(), "New active log file created");
@@ -412,7 +412,7 @@ mod test_log_file {
     use super::*;
     use tempfile::{TempDir, tempdir};
 
-    const LOG: &str = "000001.log";
+    const LOG: &str = "000000.log";
 
     fn get_dir() -> TempDir {
         tempdir().expect("Failed to create temporary dir")
@@ -668,9 +668,9 @@ mod test_log_manager {
         }
 
         let log_dir = dir.path().join("logs");
+        assert!(log_dir.join("000000.log").is_file());
         assert!(log_dir.join("000001.log").is_file());
-        assert!(log_dir.join("000002.log").is_file());
-        assert!(!log_dir.join("000003.log").exists());
+        assert!(!log_dir.join("000002.log").exists());
 
         let indexed_records = manager.scan_full().expect("Failed to scan records");
         let expected_locations = expected_locations(&records);
