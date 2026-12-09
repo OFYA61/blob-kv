@@ -1,22 +1,10 @@
-use std::collections::HashMap;
-
 use bon::Builder;
 
 use crate::{
+    index::IndexManager,
     log::{LogConfig, LogFileInitError, LogManager, LogManagerInitError, RecordScanError},
     record::{Record, RecordCreateError, RecordOp},
 };
-
-pub struct IndexEntry {
-    log_index: usize,
-    pos: u64,
-}
-
-impl IndexEntry {
-    pub fn new(log_index: usize, pos: u64) -> Self {
-        Self { log_index, pos }
-    }
-}
 
 #[derive(Debug, Builder)]
 pub struct EngineConfig {
@@ -25,7 +13,7 @@ pub struct EngineConfig {
 
 pub struct Engine {
     log_manager: LogManager,
-    index: HashMap<String, IndexEntry>,
+    index: IndexManager,
 }
 
 impl Engine {
@@ -35,18 +23,7 @@ impl Engine {
         let EngineConfig { log_config } = config;
 
         let log_manager = LogManager::init(log_config)?;
-        let mut index = HashMap::new();
-        let records = log_manager.scan_full()?;
-
-        for record_index in records {
-            let key = record_index.record.key;
-            let log_index = record_index.log_index;
-            let pos = record_index.pos;
-            match record_index.record.op {
-                RecordOp::Set => index.insert(key, IndexEntry::new(log_index, pos)),
-                RecordOp::Del => index.remove(&key),
-            };
-        }
+        let index = log_manager.generate_index()?;
 
         tracing::debug!("Engine initiated");
         Ok(Self { log_manager, index })
@@ -67,8 +44,18 @@ impl Engine {
         tracing::debug!(key, "Setting value for key: {}", value);
 
         let record = Record::new(key, value, RecordOp::Set)?;
-        let new_pos = self.log_manager.append(&record)?;
-        self.index.insert(key.to_string(), new_pos);
+        match self.log_manager.append(&record) {
+            Ok(entry) => self.index.add(key, entry),
+            Err(err) => {
+                tracing::error!(
+                    key,
+                    value,
+                    "Failed to append set entry to log with error '{:?}'",
+                    err
+                );
+                return Err(err.into());
+            }
+        };
 
         tracing::debug!(key, "Set value for key");
         Ok(())
@@ -76,14 +63,25 @@ impl Engine {
 
     pub fn del(&mut self, key: &str) -> Result<bool, EngineDelError> {
         tracing::debug!(key, "Deleting value for key");
-        if !self.index.contains_key(key) {
+
+        let index_record = self.index.del(key);
+        if index_record.is_none() {
             tracing::debug!(key, "Key not present");
             return Ok(false);
         }
 
         let del_record = Record::new(key, "", RecordOp::Del)?;
-        self.log_manager.append(&del_record)?;
-        self.index.remove(key);
+        if let Err(e) = self.log_manager.append(&del_record) {
+            tracing::error!(
+                key,
+                "Failed to append delete record to log, adding key back to index with error '{:?}'",
+                e
+            );
+            if let Some(index_record) = index_record {
+                self.index.add(key, index_record);
+            }
+            return Err(e.into());
+        }
 
         tracing::debug!(key, "Deleted value for key");
         Ok(true)

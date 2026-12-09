@@ -8,8 +8,8 @@ use std::{
 use bon::Builder;
 
 use crate::{
-    engine::IndexEntry,
-    record::{Record, RecordDecodeError},
+    index::{IndexEntry, IndexManager},
+    record::{Record, RecordDecodeError, RecordOp},
 };
 
 const HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
@@ -96,15 +96,17 @@ impl LogManager {
             Some(name) => name.clone(),
             None => String::from("000000.log"),
         };
-        let active_log_index = log_file_names.len();
+
+        let mut inactive_logs = Vec::with_capacity(log_file_names.len());
+        for (index, file_name) in log_file_names.iter().enumerate() {
+            tracing::info!(name = file_name, "Opening inactive log file");
+            inactive_logs.push(LogFile::init(log_dir.join(file_name), true, index)?);
+        }
 
         tracing::info!(name = active_log_file_name, "Opening active log file");
-        let active_log = LogFile::init(log_dir.join(&active_log_file_name), false)?;
-        let mut inactive_logs = Vec::with_capacity(log_file_names.len());
-        for file_name in &log_file_names {
-            tracing::info!(name = file_name, "Opening inactive log file");
-            inactive_logs.push(LogFile::init(log_dir.join(file_name), true)?);
-        }
+        let active_log_index = log_file_names.len();
+        let active_log =
+            LogFile::init(log_dir.join(&active_log_file_name), false, active_log_index)?;
 
         tracing::info!(dir = config.data_dir, "LogManager initialization complete");
         Ok(Self {
@@ -115,35 +117,28 @@ impl LogManager {
         })
     }
 
-    pub fn scan_full(&self) -> Result<Vec<RecordIndex>, RecordScanError> {
+    pub fn generate_index(&self) -> Result<IndexManager, RecordScanError> {
         tracing::info!(dir = self.config.data_dir, "Initiating full log scan");
 
-        let mut records = Vec::new();
+        let mut index_manager = IndexManager::new();
+
         for (index, log_file) in self.inactive_logs.iter().enumerate() {
             tracing::info!(
                 log_file_index = index,
                 path = log_file.path.to_str(),
                 "Scanning inactive log file"
             );
-            let log_records = log_file.scan_full()?;
-            for record_wrap in log_records {
-                let record_index = RecordIndex::from_wrap(record_wrap, index);
-                records.push(record_index);
-            }
+            log_file.populate_index(&mut index_manager)?;
         }
 
         tracing::info!(
             path = self.active_log.path.to_str(),
             "Scanning active log file"
         );
-        let log_records = self.active_log.scan_full()?;
-        for record_wrap in log_records {
-            let record_index = RecordIndex::from_wrap(record_wrap, self.active_log_index);
-            records.push(record_index);
-        }
+        self.active_log.populate_index(&mut index_manager)?;
 
         tracing::info!(dir = self.config.data_dir, "Full log scan complete");
-        Ok(records)
+        Ok(index_manager)
     }
 
     pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<Record, RecordScanError> {
@@ -196,7 +191,8 @@ impl LogManager {
                 .join("logs")
                 .join(format!("{:06}.log", self.active_log_index));
             tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
-            let new_active_log = LogFile::init(PathBuf::from(&log_path), false)?;
+            let new_active_log =
+                LogFile::init(PathBuf::from(&log_path), false, self.active_log_index)?;
             tracing::info!(log_path = log_path.to_str(), "New active log file created");
 
             self.active_log.file.unlock()?;
@@ -207,7 +203,8 @@ impl LogManager {
                 path = old_active_log_path.to_str(),
                 "Marking current log as inactive"
             );
-            let new_inactive_log = LogFile::init(old_active_log_path, true)?;
+            let new_inactive_log =
+                LogFile::init(old_active_log_path, true, self.active_log_index - 1)?;
             self.inactive_logs.push(new_inactive_log);
         }
 
@@ -226,12 +223,13 @@ impl LogManager {
 struct LogFile {
     file: fs::File,
     path: PathBuf,
+    index: usize,
     read_only: bool,
     size_in_bytes: u64,
 }
 
 impl LogFile {
-    fn init(path: PathBuf, read_only: bool) -> Result<Self, LogFileInitError> {
+    fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
         let exists = path.exists();
 
         let mut file = fs::OpenOptions::new()
@@ -268,6 +266,7 @@ impl LogFile {
         Ok(Self {
             file,
             read_only,
+            index,
             path,
             size_in_bytes,
         })
@@ -285,10 +284,9 @@ impl LogFile {
         Ok(position)
     }
 
-    fn scan_full(&self) -> Result<Vec<RecordWrap>, RecordScanError> {
+    fn populate_index(&self, index: &mut IndexManager) -> Result<(), RecordScanError> {
         let file_size = self.file.metadata()?.len();
         let mut offset = HEADER_LENGTH as u64;
-        let mut records = Vec::new();
         let mut decode_failures = Vec::new();
 
         while offset < file_size {
@@ -311,18 +309,21 @@ impl LogFile {
                 }
             };
 
-            records.push(RecordWrap {
-                record,
-                pos: offset,
-            });
+            match record.op {
+                RecordOp::Set => index.add(&record.key, IndexEntry::new(self.index, offset)),
+                RecordOp::Del => {
+                    index.del(&record.key);
+                }
+            }
             offset += bytes.len() as u64;
         }
 
+        // TODO: consider if a full on failure makes sense if there are corrupt records
         if !decode_failures.is_empty() {
             return Err(RecordScanError::DecodingFailures(decode_failures));
         }
 
-        Ok(records)
+        Ok(())
     }
 
     fn scan_record(&self, position: u64) -> Result<Record, RecordScanError> {
@@ -380,29 +381,6 @@ pub struct RecordDecodeFailure {
     pub error: RecordDecodeError,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordIndex {
-    pub record: Record,
-    pub log_index: usize,
-    pub pos: u64,
-}
-
-impl RecordIndex {
-    fn from_wrap(wrap: RecordWrap, log_index: usize) -> Self {
-        Self {
-            record: wrap.record,
-            log_index,
-            pos: wrap.pos,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RecordWrap {
-    record: Record,
-    pos: u64,
-}
-
 #[cfg(test)]
 mod test_log_file {
     use std::{
@@ -410,12 +388,16 @@ mod test_log_file {
         fs::{File, OpenOptions},
     };
 
-    use crate::record::{RecordDecodeError, RecordOp};
+    use crate::{
+        index::IndexManager,
+        record::{RecordDecodeError, RecordOp},
+    };
 
     use super::*;
     use tempfile::{TempDir, tempdir};
 
     const LOG: &str = "000000.log";
+    const LOG_INDEX: usize = 3;
 
     fn get_dir() -> TempDir {
         tempdir().expect("Failed to create temporary dir")
@@ -427,25 +409,31 @@ mod test_log_file {
             .expect("Failed to write default header to log");
     }
 
+    fn create_log(dir: &TempDir, read_only: bool) -> LogFile {
+        LogFile::init(dir.path().join(LOG), read_only, LOG_INDEX).expect("Failed to initialize log")
+    }
+
     #[test]
     fn it_creates_new_log_when_initializing() {
         let dir = get_dir();
         let path = dir.path().join(LOG);
-        let log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let log = create_log(&dir, false);
         assert!(path.exists());
+        assert_eq!(log.index, LOG_INDEX);
 
         drop(log);
-        let _ = LogFile::init(dir.path().join(LOG), true).expect("Failed to reopen log");
+        let log = create_log(&dir, true);
+        assert_eq!(log.index, LOG_INDEX);
     }
 
     #[test]
     fn it_fails_to_initialize_when_log_file_is_locked() {
         let dir = get_dir();
         let path = dir.path().join(LOG);
-        let log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let log = create_log(&dir, false);
         assert!(path.exists());
 
-        let result = LogFile::init(dir.path().join(LOG), true);
+        let result = LogFile::init(dir.path().join(LOG), true, LOG_INDEX);
         assert_matches!(result, Err(LogFileInitError::Lock(_)));
 
         drop(log);
@@ -455,7 +443,8 @@ mod test_log_file {
     fn it_opens_existing_log_when_initializing() {
         let dir = get_dir();
         create_empty_log(&dir);
-        let _ = LogFile::init(dir.path().join(LOG), true).expect("Failed to open existing log");
+        let log = create_log(&dir, true);
+        assert_eq!(log.index, LOG_INDEX);
     }
 
     #[test]
@@ -467,7 +456,7 @@ mod test_log_file {
         file.write_all(&header)
             .expect("Failed to write header to log");
 
-        let result = LogFile::init(dir.path().join(LOG), true);
+        let result = LogFile::init(dir.path().join(LOG), true, LOG_INDEX);
         assert_matches!(result, Err(LogFileInitError::InvalidMagic));
     }
 
@@ -480,14 +469,14 @@ mod test_log_file {
         file.write_all(&header)
             .expect("Failed to write header to log");
 
-        let result = LogFile::init(dir.path().join(LOG), true);
+        let result = LogFile::init(dir.path().join(LOG), true, LOG_INDEX);
         assert_matches!(result, Err(LogFileInitError::InvalidVersion(255)));
     }
 
     #[test]
     fn it_appends() {
         let dir = get_dir();
-        let mut log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let mut log = create_log(&dir, false);
 
         let record = Record::new("hello", "world", RecordOp::Set).unwrap();
 
@@ -500,7 +489,7 @@ mod test_log_file {
     #[test]
     fn it_appends_and_retrieves_multiple_records() {
         let dir = get_dir();
-        let mut log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let mut log = create_log(&dir, false);
 
         let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = Record::new("hello2", "world2", RecordOp::Set).unwrap();
@@ -526,9 +515,9 @@ mod test_log_file {
     }
 
     #[test]
-    fn it_scans_multiple_records() {
+    fn it_populates_index_with_multiple_records() {
         let dir = get_dir();
-        let mut log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let mut log = create_log(&dir, false);
 
         let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = Record::new("hello2", "", RecordOp::Set).unwrap();
@@ -538,20 +527,61 @@ mod test_log_file {
         let pos2 = log.append(&record2).expect("Failed to append record2");
         let pos3 = log.append(&record3).expect("Failed to append record3");
 
-        let scan = log.scan_full().expect("Failed to scan records");
-        assert_eq!(scan.len(), 3);
-        assert_eq!(scan[0].record, record1);
-        assert_eq!(scan[0].pos, pos1);
-        assert_eq!(scan[1].record, record2);
-        assert_eq!(scan[1].pos, pos2);
-        assert_eq!(scan[2].record, record3);
-        assert_eq!(scan[2].pos, pos3);
+        let mut index = IndexManager::new();
+        log.populate_index(&mut index)
+            .expect("Failed to populate index");
+
+        for (record, pos) in [(&record1, pos1), (&record2, pos2), (&record3, pos3)] {
+            let entry = index
+                .get(&record.key)
+                .expect("Failed to find record in index");
+            assert_eq!(entry.log_index, LOG_INDEX);
+            assert_eq!(entry.pos, pos);
+        }
+    }
+
+    #[test]
+    fn it_keeps_the_latest_index_entry_for_duplicate_keys() {
+        let dir = get_dir();
+        let mut log = create_log(&dir, false);
+
+        let first = Record::new("hello", "world", RecordOp::Set).unwrap();
+        let second = Record::new("hello", "mars", RecordOp::Set).unwrap();
+
+        log.append(&first).expect("Failed to append first record");
+        let second_pos = log.append(&second).expect("Failed to append second record");
+
+        let mut index = IndexManager::new();
+        log.populate_index(&mut index)
+            .expect("Failed to populate index");
+
+        let entry = index.get("hello").expect("Failed to find record in index");
+        assert_eq!(entry.log_index, LOG_INDEX);
+        assert_eq!(entry.pos, second_pos);
+    }
+
+    #[test]
+    fn it_removes_deleted_keys_when_populating_index() {
+        let dir = get_dir();
+        let mut log = create_log(&dir, false);
+
+        let set = Record::new("hello", "world", RecordOp::Set).unwrap();
+        let del = Record::new("hello", "", RecordOp::Del).unwrap();
+
+        log.append(&set).expect("Failed to append set record");
+        log.append(&del).expect("Failed to append delete record");
+
+        let mut index = IndexManager::new();
+        log.populate_index(&mut index)
+            .expect("Failed to populate index");
+
+        assert!(index.get("hello").is_none());
     }
 
     #[test]
     fn it_rejects_invalid_record_positions() {
         let dir = get_dir();
-        let mut log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let mut log = create_log(&dir, false);
 
         let record = Record::new("hello", "world", RecordOp::Set).unwrap();
         let pos = log.append(&record).expect("Failed to append record");
@@ -561,9 +591,9 @@ mod test_log_file {
     }
 
     #[test]
-    fn it_fails_scanning_when_records_are_corrupt() {
+    fn it_fails_populating_index_when_records_are_corrupt() {
         let dir = get_dir();
-        let mut log = LogFile::init(dir.path().join(LOG), false).expect("Failed to create log");
+        let mut log = create_log(&dir, false);
 
         let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = Record::new("hello2", "", RecordOp::Set).unwrap();
@@ -594,9 +624,11 @@ mod test_log_file {
         corrupt(pos3 + record3.encode().len() as u64 - 1);
         drop(file);
 
-        let log = LogFile::init(dir.path().join(LOG), true).expect("Failed to reopne log");
+        let log =
+            LogFile::init(dir.path().join(LOG), true, LOG_INDEX).expect("Failed to reopen log");
+        let mut index = IndexManager::new();
 
-        let result = log.scan_full();
+        let result = log.populate_index(&mut index);
         assert_matches!(
             result,
             Err(RecordScanError::DecodingFailures(failures))
@@ -611,7 +643,7 @@ mod test_log_file {
 
 #[cfg(test)]
 mod test_log_manager {
-    use crate::record::RecordOp;
+    use crate::{index::IndexManager, record::RecordOp};
 
     use super::*;
     use tempfile::{TempDir, tempdir};
@@ -660,6 +692,14 @@ mod test_log_manager {
         ]
     }
 
+    fn assert_index_entry(index: &IndexManager, key: &str, log_index: usize, pos: u64) {
+        let entry = index
+            .get(key)
+            .expect("Failed to find key in generated index");
+        assert_eq!(entry.log_index, log_index);
+        assert_eq!(entry.pos, pos);
+    }
+
     #[test]
     fn it_creates_new_log_files_when_appending_records() {
         let dir = get_dir();
@@ -675,17 +715,67 @@ mod test_log_manager {
         assert!(log_dir.join("000001.log").is_file());
         assert!(!log_dir.join("000002.log").exists());
 
-        let indexed_records = manager.scan_full().expect("Failed to scan records");
-        let expected_locations = expected_locations(&records);
+        let index = manager.generate_index().expect("Failed to generate index");
 
-        assert_eq!(indexed_records.len(), records.len());
-        for ((indexed, record), (log_index, pos)) in
-            indexed_records.iter().zip(&records).zip(expected_locations)
-        {
-            assert_eq!(indexed.record, *record);
-            assert_eq!(indexed.log_index, log_index);
-            assert_eq!(indexed.pos, pos);
+        for (record, (log_index, pos)) in records.iter().zip(expected_locations(&records)) {
+            assert_index_entry(&index, &record.key, log_index, pos);
         }
+        assert!(index.get("missing").is_none());
+    }
+
+    #[test]
+    fn it_generates_index_after_reopening_log_files() {
+        let dir = get_dir();
+        let records = create_records();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        for record in &records {
+            manager.append(record).expect("Failed to append record");
+        }
+        drop(manager);
+
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let index = manager.generate_index().expect("Failed to generate index");
+
+        for (record, (log_index, pos)) in records.iter().zip(expected_locations(&records)) {
+            assert_index_entry(&index, &record.key, log_index, pos);
+        }
+    }
+
+    #[test]
+    fn it_keeps_the_latest_index_entry_for_duplicate_keys() {
+        let dir = get_dir();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        let first = Record::new("key", "first", RecordOp::Set).unwrap();
+        let second = Record::new("key", "second", RecordOp::Set).unwrap();
+
+        manager
+            .append(&first)
+            .expect("Failed to append first record");
+        let latest = manager
+            .append(&second)
+            .expect("Failed to append second record");
+
+        let index = manager.generate_index().expect("Failed to generate index");
+        assert_index_entry(&index, "key", latest.log_index, latest.pos);
+    }
+
+    #[test]
+    fn it_omits_deleted_keys_from_generated_index() {
+        let dir = get_dir();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        let set = Record::new("key", "value", RecordOp::Set).unwrap();
+        let del = Record::new("key", "", RecordOp::Del).unwrap();
+
+        manager.append(&set).expect("Failed to append set record");
+        manager
+            .append(&del)
+            .expect("Failed to append delete record");
+
+        let index = manager.generate_index().expect("Failed to generate index");
+        assert!(index.get("key").is_none());
     }
 
     #[test]
