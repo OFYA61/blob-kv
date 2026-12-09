@@ -96,6 +96,9 @@ impl Record {
             return Err(RecordDecodeError::RecordSizeTooHigh(record_len));
         }
 
+        // SAFETY: the minimum response length check above guarantees that every
+        // fixed-size header field can be read. Variable-length fields are
+        // bounds-checked before they are sliced.
         unsafe {
             let mut offset = 0;
 
