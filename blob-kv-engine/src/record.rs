@@ -96,7 +96,7 @@ impl Record {
             return Err(RecordDecodeError::RecordSizeTooHigh(record_len));
         }
 
-        // SAFETY: the minimum response length check above guarantees that every
+        // SAFETY: the minimum record length check above guarantees that every
         // fixed-size header field can be read. Variable-length fields are
         // bounds-checked before they are sliced.
         unsafe {
@@ -214,7 +214,7 @@ pub enum RecordDecodeError {
         value_len: u32,
         expected: u32,
     },
-    #[error("record size below require minimum of {RECORD_MIN_LENGTH}, got '{0}'")]
+    #[error("record size below allowed minimum of {RECORD_MIN_LENGTH}, got '{0}'")]
     RecordSizeTooLow(u32),
     #[error("record size above allowed maximum of {RECORD_MAX_LENGTH}, got '{0}'")]
     RecordSizeTooHigh(u32),

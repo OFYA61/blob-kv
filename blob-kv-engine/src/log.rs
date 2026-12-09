@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{self, Seek, Write},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -97,7 +97,7 @@ impl LogManager {
             log_file_names
         );
 
-        // Keep track of the active log seperatly
+        // Keep track of the active log separatly
         let active_log_file_name = match log_file_names.pop() {
             Some(name) => name.clone(),
             None => String::from("000000.log"),
@@ -193,11 +193,10 @@ impl LogManager {
             );
 
             let next_log_index = self.active_log.next_log_index()?;
-            self.active_log_index += 1;
             let old_active_log_path = self.active_log.path.clone();
             let log_path = old_active_log_path.with_file_name(format!("{:06}.log", next_log_index));
             tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
-            let new_active_log = LogFile::init(log_path.clone(), false, self.active_log_index)?;
+            let new_active_log = LogFile::init(log_path.clone(), false, self.active_log_index + 1)?;
             tracing::info!(log_path = log_path.to_str(), "New active log file created");
 
             tracing::info!(
@@ -206,9 +205,9 @@ impl LogManager {
             );
             self.active_log.file.unlock()?;
             self.active_log = new_active_log;
-            let new_inactive_log =
-                LogFile::init(old_active_log_path, true, self.active_log_index - 1)?;
+            let new_inactive_log = LogFile::init(old_active_log_path, true, self.active_log_index)?;
             self.inactive_logs.push(new_inactive_log);
+            self.active_log_index += 1;
         }
 
         let pos = self.active_log.append(record)?;
@@ -339,6 +338,10 @@ impl LogFile {
         self.file.read_exact_at(&mut len_buf, position)?;
 
         let len = u32::from_le_bytes(len_buf);
+        if self.file.metadata()?.size() - position < len as u64 {
+            return Err(RecordScanError::UnexpectedEOF);
+        }
+
         let mut buffer = vec![0u8; len as usize];
         self.file.read_exact_at(&mut buffer, position)?;
 
@@ -387,6 +390,8 @@ pub enum RecordScanError {
     DecodingFailures(Vec<RecordDecodeFailure>),
     #[error("invalid log file index: {0:?}")]
     InvalidLogIndex(usize),
+    #[error("Enexpected EOF")]
+    UnexpectedEOF,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,6 +775,8 @@ mod test_log_manager {
         assert!(log_dir.join("000007.log").is_file());
         assert!(!log_dir.join("000001.log").exists());
         assert!(!log_dir.join("000002.log").exists());
+        assert!(!log_dir.join("000003.log").exists());
+        assert!(!log_dir.join("000004.log").exists());
     }
 
     #[test]
