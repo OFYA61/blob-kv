@@ -192,23 +192,20 @@ impl LogManager {
                 "Maximum log file size exceeded"
             );
 
+            let next_log_index = self.active_log.next_log_index()?;
             self.active_log_index += 1;
-            let log_path = PathBuf::from(&self.config.data_dir)
-                .join("logs")
-                .join(format!("{:06}.log", self.active_log_index));
-            tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
-            let new_active_log =
-                LogFile::init(PathBuf::from(&log_path), false, self.active_log_index)?;
-            tracing::info!(log_path = log_path.to_str(), "New active log file created");
-
-            self.active_log.file.unlock()?;
             let old_active_log_path = self.active_log.path.clone();
-            self.active_log = new_active_log;
+            let log_path = old_active_log_path.with_file_name(format!("{:06}.log", next_log_index));
+            tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
+            let new_active_log = LogFile::init(log_path.clone(), false, self.active_log_index)?;
+            tracing::info!(log_path = log_path.to_str(), "New active log file created");
 
             tracing::info!(
                 path = old_active_log_path.to_str(),
                 "Marking current log as inactive"
             );
+            self.active_log.file.unlock()?;
+            self.active_log = new_active_log;
             let new_inactive_log =
                 LogFile::init(old_active_log_path, true, self.active_log_index - 1)?;
             self.inactive_logs.push(new_inactive_log);
@@ -347,6 +344,15 @@ impl LogFile {
 
         Ok(buffer)
     }
+
+    fn next_log_index(&self) -> Result<usize, LogFileInitError> {
+        self.path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<usize>().ok())
+            .and_then(|index| index.checked_add(1))
+            .ok_or_else(|| LogFileInitError::InvalidFileName(self.path.clone()))
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -367,6 +373,8 @@ pub enum LogFileInitError {
     InvalidMagic,
     #[error("invalid version '{0}'")]
     InvalidVersion(u16),
+    #[error("invalid log file name: {0:?}")]
+    InvalidFileName(PathBuf),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -683,6 +691,14 @@ mod test_log_manager {
         ]
     }
 
+    fn create_empty_log(dir: &TempDir, name: &str) {
+        let log_dir = dir.path().join("logs");
+        fs::create_dir_all(&log_dir).expect("Failed to create log dir");
+        let mut file = fs::File::create(log_dir.join(name)).expect("Failed to create log file");
+        file.write_all(&DEFAULT_HEADER)
+            .expect("Failed to write default header to log");
+    }
+
     const MAX_LOG_FILE_SIZE: u64 = 100;
 
     fn expected_locations(records: &[Record]) -> [(usize, u64); 5] {
@@ -727,6 +743,33 @@ mod test_log_manager {
             assert_index_entry(&index, &record.key, log_index, pos);
         }
         assert!(index.get("missing").is_none());
+    }
+
+    #[test]
+    fn it_names_the_next_log_after_the_active_log_file() {
+        let dir = get_dir();
+        create_empty_log(&dir, "000005.log");
+
+        let mut manager = create_manager(&dir, 40);
+        let first = Record::new("first", "one", RecordOp::Set).unwrap();
+        let second = Record::new("second", "two", RecordOp::Set).unwrap();
+
+        let first_entry = manager
+            .append(&first)
+            .expect("Failed to append first record");
+        let second_entry = manager
+            .append(&second)
+            .expect("Failed to append second record");
+
+        assert_eq!(first_entry.log_index, 1);
+        assert_eq!(second_entry.log_index, 2);
+
+        let log_dir = dir.path().join("logs");
+        assert!(log_dir.join("000005.log").is_file());
+        assert!(log_dir.join("000006.log").is_file());
+        assert!(log_dir.join("000007.log").is_file());
+        assert!(!log_dir.join("000001.log").exists());
+        assert!(!log_dir.join("000002.log").exists());
     }
 
     #[test]
