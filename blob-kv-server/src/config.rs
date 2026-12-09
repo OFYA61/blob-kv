@@ -12,6 +12,7 @@ pub struct ServerConfig {
     #[arg(long, env = "BLOB_KV_SERVER_HOST", default_value = DEFAULT_HOST)]
     pub host: String,
 
+    /// Port to listen on. Use 0 to let the OS choose an available port.
     #[arg(long, env = "BLOB_KV_SERVER_PORT", default_value_t = DEFAULT_PORT)]
     pub port: u16,
 

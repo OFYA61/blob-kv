@@ -66,6 +66,6 @@ Dependency rules:
 - E2E tests live in `blob-kv-e2e-tests/tests/*.rs`, one file per behavior area. Each file starts with `mod common;` and uses `TestServer` and `TestClient` from `tests/common/mod.rs`.
 - `blob-kv-e2e-tests/Cargo.toml` compiles the real `blob-kv-server/src/main.rs` and `blob-kv-cli/src/main.rs` as `blob-kv-server-e2e` and `blob-kv-cli-e2e` (`[[bin]]` targets with `test = false`), so the tests always exercise the current sources.
 - Adding a dependency to `blob-kv-server` or `blob-kv-cli` also requires adding it to `blob-kv-e2e-tests/Cargo.toml`, otherwise the e2e build breaks.
-- `TestServer` starts the server on a free port with a temporary data directory and polls the TCP address until it accepts connections.
-- `TestClient` runs the CLI once per command through a pseudo-terminal, because reedline requires a terminal.
+- `TestServer` starts the server with `--port 0` and a temporary data directory, reads the OS-assigned address from `<data-dir>/server/socket`, and polls that address until it accepts connections.
+- `TestClient` runs the CLI once per command through a pseudo-terminal, because reedline requires a terminal. It resolves the server address by reading `<data-dir>/server/socket`.
 - `TestClient` normalizes output: ANSI escapes are removed, the trailing `Aborted!` line is dropped from stdout, and reedline prompt lines (starting with `>`) are dropped from stderr.

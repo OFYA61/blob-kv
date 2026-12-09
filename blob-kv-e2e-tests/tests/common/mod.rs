@@ -6,7 +6,7 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::process::CommandExt,
@@ -14,14 +14,13 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use assert_cmd::cargo::cargo_bin;
 use predicates::prelude::Predicate;
 use tempfile::TempDir;
 
-const HOST: &str = "127.0.0.1";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,8 +107,12 @@ impl TestServer {
     fn launch(&mut self) -> Result<(), ServerStartError> {
         self.stop();
 
-        let port = free_port().map_err(ServerStartError::Io)?;
-        self.address = SocketAddr::from(([127, 0, 0, 1], port));
+        let previous_address = self.address;
+        let previous_socket = read_socket_file(&socket_path(&self.data_dir)).ok();
+
+        // Ask the OS for a port so there is no gap between choosing a free
+        // port and the server binding it.
+        self.address = SocketAddr::from(([127, 0, 0, 1], 0));
 
         let stdout = File::create(&self.stdout_path).map_err(ServerStartError::Io)?;
         let stderr = File::create(&self.stderr_path).map_err(ServerStartError::Io)?;
@@ -130,7 +133,7 @@ impl TestServer {
 
         self.child = Some(child);
 
-        if let Err(err) = self.wait_until_ready() {
+        if let Err(err) = self.wait_until_ready(previous_address, previous_socket) {
             self.stop();
             return Err(err);
         }
@@ -138,7 +141,12 @@ impl TestServer {
         Ok(())
     }
 
-    fn wait_until_ready(&mut self) -> Result<(), ServerStartError> {
+    fn wait_until_ready(
+        &mut self,
+        previous_address: SocketAddr,
+        previous_socket: Option<(SocketAddr, Option<SystemTime>)>,
+    ) -> Result<(), ServerStartError> {
+        let socket_path = socket_path(&self.data_dir);
         let deadline = Instant::now() + STARTUP_TIMEOUT;
 
         loop {
@@ -157,9 +165,29 @@ impl TestServer {
                 }
             }
 
+            // The server writes its OS-assigned address to the data directory
+            // once it is listening. Ignore a stale file left by an earlier
+            // server, unless it was rewritten for this launch.
+            if let Ok((address, modified)) = read_socket_file(&socket_path) {
+                let is_current = match &previous_socket {
+                    None => true,
+                    Some((stale_address, stale_modified)) => {
+                        address != *stale_address
+                            || (previous_address.port() != 0 && address == previous_address)
+                            || modified != *stale_modified
+                    }
+                };
+
+                if is_current {
+                    self.address = address;
+                }
+            }
+
             // The server has no explicit ready message, so poll the address
             // with a bounded timeout instead of sleeping for a fixed period.
-            if TcpStream::connect_timeout(&self.address, Duration::from_millis(100)).is_ok() {
+            if self.address.port() != 0
+                && TcpStream::connect_timeout(&self.address, Duration::from_millis(100)).is_ok()
+            {
                 return Ok(());
             }
 
@@ -339,16 +367,26 @@ impl CommandResult {
 }
 
 pub struct TestClient {
-    address: SocketAddr,
+    data_dir: PathBuf,
 }
 
 impl TestClient {
-    pub fn new(address: SocketAddr) -> Self {
-        Self { address }
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
     }
 
     pub fn address(&self) -> SocketAddr {
-        self.address
+        let socket_path = socket_path(&self.data_dir);
+        read_socket_file(&socket_path)
+            .map(|(address, _)| address)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to read server address from {}: {err}",
+                    socket_path.display()
+                )
+            })
     }
 
     pub fn set(&self, key: &str, value: &str) -> CommandResult {
@@ -383,12 +421,13 @@ impl TestClient {
         pty.set_raw_mode()
             .expect("failed to put pseudo-terminal in raw mode");
 
+        let address = self.address();
         let mut command = Command::new(cli_binary());
         command
             .arg("--host")
-            .arg(self.address.ip().to_string())
+            .arg(address.ip().to_string())
             .arg("--port")
-            .arg(self.address.port().to_string())
+            .arg(address.port().to_string())
             .args(extra_args)
             // Without a real terminal emulator, a dumb terminal prevents
             // reedline from waiting for cursor-position responses.
@@ -581,11 +620,21 @@ impl Pty {
     }
 }
 
-fn free_port() -> io::Result<u16> {
-    let listener = TcpListener::bind((HOST, 0))?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+fn socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("server").join("socket")
+}
+
+fn read_socket_file(path: &Path) -> io::Result<(SocketAddr, Option<SystemTime>)> {
+    let modified = fs::metadata(path)?.modified().ok();
+    let contents = fs::read_to_string(path)?;
+    let address = contents.trim().parse().map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid socket address in {}: {err}", path.display()),
+        )
+    })?;
+
+    Ok((address, modified))
 }
 
 fn server_binary() -> PathBuf {

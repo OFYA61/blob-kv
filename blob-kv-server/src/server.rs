@@ -1,4 +1,4 @@
-use std::{io::ErrorKind, net::SocketAddr, sync::Arc};
+use std::{fs, io::ErrorKind, net::SocketAddr, path::Path, sync::Arc};
 
 use blob_kv_engine::Engine;
 use blob_kv_protocol::{OpCode, REQUEST_HEADER_LENGTH, Request, Response, Status};
@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::error::{RequestHandleError, ToErrorResponse};
 
-pub async fn run(engine: Engine, host: &str, port: u16) -> Result<(), ()> {
+pub async fn run(engine: Engine, host: &str, port: u16, data_dir: &Path) -> Result<(), ()> {
     let engine = Arc::new(Mutex::new(engine));
 
     let listener = match TcpListener::bind((host, port)).await {
@@ -21,6 +21,31 @@ pub async fn run(engine: Engine, host: &str, port: u16) -> Result<(), ()> {
         }
     };
 
+    let address = match listener.local_addr() {
+        Ok(address) => address,
+        Err(err) => {
+            tracing::error!("Failed to get TcpListener address: {:?}", err);
+            return Err(());
+        }
+    };
+
+    let socket_path = data_dir.join("server").join("socket");
+
+    tracing::info!(
+        address = %address,
+        path = %socket_path.display(),
+        "Server listening"
+    );
+
+    if let Err(err) = write_socket_file(&socket_path, address) {
+        tracing::error!(
+            path = %socket_path.display(),
+            "Failed to write socket file: {:?}",
+            err
+        );
+        return Err(());
+    }
+
     loop {
         match listener.accept().await {
             Ok((socket, address)) => {
@@ -30,6 +55,14 @@ pub async fn run(engine: Engine, host: &str, port: u16) -> Result<(), ()> {
             Err(err) => tracing::error!("Failed to accept connection{:?}", err),
         }
     }
+}
+
+fn write_socket_file(path: &Path, address: SocketAddr) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    fs::write(path, format!("{address}\n"))
 }
 
 async fn handle_connection(mut socket: TcpStream, engine: Arc<Mutex<Engine>>, address: SocketAddr) {
