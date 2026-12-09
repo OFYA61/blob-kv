@@ -190,22 +190,25 @@ impl LogManager {
                 max_log_file_size = self.config.max_log_file_size,
                 "Maximum log file size exceeded"
             );
-            self.active_log.file.unlock()?;
-
-            tracing::info!(
-                path = self.active_log.path.to_str(),
-                "Marking current log as inactive"
-            );
-            let new_inactive_log = LogFile::init(self.active_log.path.clone(), true)?;
-            self.inactive_logs.push(new_inactive_log);
 
             self.active_log_index += 1;
             let log_path = PathBuf::from(&self.config.data_dir)
                 .join("logs")
                 .join(format!("{:06}.log", self.active_log_index));
             tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
-            self.active_log = LogFile::init(PathBuf::from(&log_path), false)?;
+            let new_active_log = LogFile::init(PathBuf::from(&log_path), false)?;
             tracing::info!(log_path = log_path.to_str(), "New active log file created");
+
+            self.active_log.file.unlock()?;
+            let old_active_log_path = self.active_log.path.clone();
+            self.active_log = new_active_log;
+
+            tracing::info!(
+                path = old_active_log_path.to_str(),
+                "Marking current log as inactive"
+            );
+            let new_inactive_log = LogFile::init(old_active_log_path, true)?;
+            self.inactive_logs.push(new_inactive_log);
         }
 
         let pos = self.active_log.append(record)?;
