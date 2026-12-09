@@ -76,11 +76,17 @@ impl LogManager {
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name();
-                name.len() == 10
+                let keep = name.len() == 10
                     && name.to_string_lossy().ends_with(".log")
                     && name.to_string_lossy()[..6]
                         .chars()
-                        .all(|c| c.is_ascii_digit())
+                        .all(|c| c.is_ascii_digit());
+
+                if !keep {
+                    tracing::error!(file = name.to_str(), "Invalid log file name format");
+                }
+
+                keep
             })
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
