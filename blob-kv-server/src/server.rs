@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::error::{RequestHandleError, ToErrorResponse};
 
-pub async fn run(engine: Engine, host: &str, port: u16, data_dir: &Path) -> Result<(), ()> {
+pub async fn run(engine: Engine, host: &str, port: u16, runtime_dir: &Path) -> Result<(), ()> {
     let engine = Arc::new(Mutex::new(engine));
 
     let listener = match TcpListener::bind((host, port)).await {
@@ -29,18 +29,18 @@ pub async fn run(engine: Engine, host: &str, port: u16, data_dir: &Path) -> Resu
         }
     };
 
-    let socket_path = data_dir.join("server").join("socket");
+    let port_path = runtime_dir.join("port");
 
     tracing::info!(
         address = %address,
-        path = %socket_path.display(),
+        path = %port_path.display(),
         "Server listening"
     );
 
-    if let Err(err) = write_socket_file(&socket_path, address) {
+    if let Err(err) = write_port_file(&port_path, address.port()) {
         tracing::error!(
-            path = %socket_path.display(),
-            "Failed to write socket file: {:?}",
+            path = %port_path.display(),
+            "Failed to write port file: {:?}",
             err
         );
         return Err(());
@@ -57,12 +57,12 @@ pub async fn run(engine: Engine, host: &str, port: u16, data_dir: &Path) -> Resu
     }
 }
 
-fn write_socket_file(path: &Path, address: SocketAddr) -> std::io::Result<()> {
+fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    fs::write(path, format!("{address}\n"))
+    fs::write(path, port.to_string())
 }
 
 async fn handle_connection(mut socket: TcpStream, engine: Arc<Mutex<Engine>>, address: SocketAddr) {

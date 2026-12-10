@@ -39,7 +39,7 @@ Dependency rules:
 - `main.rs` builds the config, then the `Engine`, then calls `server::run`. The engine is shared as `Arc<tokio::sync::Mutex<Engine>>`, with one tokio task per connection. Connections stay open for many requests.
 - A request that fails to parse gets an `InvalidRequest` response and the connection is closed.
 - Logging uses `tracing` and is controlled by `RUST_LOG` (for example `RUST_LOG=debug`). The CLI does not initialize a logger.
-- Defaults: port `9999`, data directory `test-data` (git-ignored). Flags and `BLOB_KV_SERVER_*` environment variables are listed in `README.md`.
+- Defaults: port `9999`, data directory `test-data` (git-ignored), runtime directory `/run/blob-kv`. The bound port is written to `<runtime-dir>/port`. Flags and `BLOB_KV_SERVER_*` environment variables are listed in `README.md`.
 
 ## Protocol and CLI
 
@@ -50,7 +50,7 @@ Dependency rules:
 
 - Build (release, as CI does): `cargo build --profile release`
 - Lint (as CI does; any warning fails the command): `cargo clippy --all-targets --profile release -- -D warnings`
-- Run the server: `cargo run --release -p blob-kv-server -- --data-dir ./data`
+- Run the server: `cargo run --release -p blob-kv-server -- --data-dir ./data --runtime-dir /tmp/blob-kv`
 - Run the CLI: `cargo run --release -p blob-kv-cli`
 - All tests: `cargo test --release --workspace`
 - One crate: `cargo test -p blob-kv-engine`
@@ -66,6 +66,6 @@ Dependency rules:
 - E2E tests live in `blob-kv-e2e-tests/tests/*.rs`, one file per behavior area. Each file starts with `mod common;` and uses `TestServer` and `TestClient` from `tests/common/mod.rs`.
 - `blob-kv-e2e-tests/Cargo.toml` compiles the real `blob-kv-server/src/main.rs` and `blob-kv-cli/src/main.rs` as `blob-kv-server-e2e` and `blob-kv-cli-e2e` (`[[bin]]` targets with `test = false`), so the tests always exercise the current sources.
 - Adding a dependency to `blob-kv-server` or `blob-kv-cli` also requires adding it to `blob-kv-e2e-tests/Cargo.toml`, otherwise the e2e build breaks.
-- `TestServer` starts the server with `--port 0` and a temporary data directory, reads the OS-assigned address from `<data-dir>/server/socket`, and polls that address until it accepts connections.
-- `TestClient` runs the CLI once per command through a pseudo-terminal, because reedline requires a terminal. It resolves the server address by reading `<data-dir>/server/socket`.
+- `TestServer` starts the server with `--port 0`, using `data/` and `runtime/` subdirectories of a temporary directory, reads the OS-assigned port from `<runtime-dir>/port`, and polls that address until it accepts connections.
+- `TestClient` runs the CLI once per command through a pseudo-terminal, because reedline requires a terminal. It resolves the server address by reading `<runtime-dir>/port`.
 - `TestClient` normalizes output: ANSI escapes are removed, the trailing `Aborted!` line is dropped from stdout, and reedline prompt lines (starting with `>`) are dropped from stderr.

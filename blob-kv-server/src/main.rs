@@ -32,5 +32,5 @@ async fn main() -> Result<(), ()> {
         }
     };
 
-    server::run(engine, &config.host, config.port, &config.data_dir).await
+    server::run(engine, &config.host, config.port, &config.runtime_dir).await
 }

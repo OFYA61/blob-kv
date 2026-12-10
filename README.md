@@ -65,8 +65,9 @@ docker compose down -v
 ### Local
 
 ```bash
-# Start the server
-cargo run --release -p blob-kv-server -- --data-dir ./data
+# The default runtime directory /run/blob-kv requires root, so use a
+# temporary writable runtime directory for local testing.
+cargo run --release -p blob-kv-server -- --data-dir ./data --runtime-dir /tmp/blob-kv
 
 # Start the CLI client
 cargo run --release -p blob-kv-cli
@@ -97,11 +98,12 @@ SET "key with whitespaces" 'value with whitespaces'
 | `--host` | `BLOB_KV_SERVER_HOST` | Address to bind the server to | `0.0.0.0` |
 | `--port` | `BLOB_KV_SERVER_PORT` | Port to listen on; `0` picks an available port | `9999` |
 | `--data-dir` | `BLOB_KV_SERVER_DATA_DIR` | Path to the database data directory | `test-data` |
+| `--runtime-dir` | `BLOB_KV_SERVER_RUNTIME_DIR` | Directory for runtime files such as the port | `/run/blob-kv` |
 | `--max-log-file-size` | `BLOB_KV_SERVER_MAX_LOG_FILE_SIZE` | Maximum size of a log file in bytes | `268435456` (256 MiB) |
 
 Command-line arguments take precedence over environment variables.
 
-On startup the server logs the address it is listening on and writes it to `<data-dir>/server/socket`. This is especially useful with `--port 0`, where the OS assigns the port.
+The default runtime directory, `/run/blob-kv`, requires root privileges. When running the server locally as a regular user, pass a writable directory `--runtime-dir`.
 
 ## Running tests
 

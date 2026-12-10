@@ -6,7 +6,7 @@ use predicates::prelude::*;
 #[test]
 fn sequence_of_operations_returns_most_recent_values() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("alpha", "1").assert_success();
     client.set("beta", "2").assert_success();
@@ -57,7 +57,7 @@ fn sequence_of_operations_returns_most_recent_values() {
 #[test]
 fn keys_and_values_with_spaces_and_unicode_round_trip() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("hello world", "first value").assert_success();
     client

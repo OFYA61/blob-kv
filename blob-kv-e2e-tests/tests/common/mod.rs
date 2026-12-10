@@ -30,6 +30,7 @@ pub struct TestServer {
     address: SocketAddr,
     temp_dir: TempDir,
     data_dir: PathBuf,
+    runtime_dir: PathBuf,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
 }
@@ -38,7 +39,7 @@ impl TestServer {
     pub fn start() -> Self {
         let temp_dir =
             TempDir::with_prefix("blob-kv-e2e-tests-").expect("failed to create temp dir");
-        let data_dir = temp_dir.path().to_path_buf();
+        let data_dir = temp_dir.path().join("data");
         Self::start_with_dir(temp_dir, data_dir)
     }
 
@@ -64,6 +65,7 @@ impl TestServer {
     }
 
     fn new(temp_dir: TempDir, data_dir: PathBuf) -> Self {
+        let runtime_dir = temp_dir.path().join("runtime");
         let stdout_path = temp_dir.path().join("server.stdout.log");
         let stderr_path = temp_dir.path().join("server.stderr.log");
 
@@ -72,6 +74,7 @@ impl TestServer {
             address: SocketAddr::from(([127, 0, 0, 1], 0)),
             temp_dir,
             data_dir,
+            runtime_dir,
             stdout_path,
             stderr_path,
         }
@@ -83,6 +86,10 @@ impl TestServer {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime_dir
     }
 
     pub fn stdout(&self) -> String {
@@ -108,7 +115,7 @@ impl TestServer {
         self.stop();
 
         let previous_address = self.address;
-        let previous_socket = read_socket_file(&socket_path(&self.data_dir)).ok();
+        let previous_port = read_port_file(&port_path(self.runtime_dir())).ok();
 
         // Ask the OS for a port so there is no gap between choosing a free
         // port and the server binding it.
@@ -124,6 +131,8 @@ impl TestServer {
             .arg(self.address.port().to_string())
             .arg("--data-dir")
             .arg(&self.data_dir)
+            .arg("--runtime-dir")
+            .arg(self.runtime_dir())
             .current_dir(self.temp_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
@@ -133,7 +142,7 @@ impl TestServer {
 
         self.child = Some(child);
 
-        if let Err(err) = self.wait_until_ready(previous_address, previous_socket) {
+        if let Err(err) = self.wait_until_ready(previous_address, previous_port) {
             self.stop();
             return Err(err);
         }
@@ -144,9 +153,9 @@ impl TestServer {
     fn wait_until_ready(
         &mut self,
         previous_address: SocketAddr,
-        previous_socket: Option<(SocketAddr, Option<SystemTime>)>,
+        previous_port: Option<(u16, Option<SystemTime>)>,
     ) -> Result<(), ServerStartError> {
-        let socket_path = socket_path(&self.data_dir);
+        let port_path = port_path(self.runtime_dir());
         let deadline = Instant::now() + STARTUP_TIMEOUT;
 
         loop {
@@ -165,21 +174,21 @@ impl TestServer {
                 }
             }
 
-            // The server writes its OS-assigned address to the data directory
+            // The server writes its OS-assigned port to the runtime directory
             // once it is listening. Ignore a stale file left by an earlier
             // server, unless it was rewritten for this launch.
-            if let Ok((address, modified)) = read_socket_file(&socket_path) {
-                let is_current = match &previous_socket {
+            if let Ok((port, modified)) = read_port_file(&port_path) {
+                let is_current = match &previous_port {
                     None => true,
-                    Some((stale_address, stale_modified)) => {
-                        address != *stale_address
-                            || (previous_address.port() != 0 && address == previous_address)
+                    Some((stale_port, stale_modified)) => {
+                        port != *stale_port
+                            || (previous_address.port() != 0 && port == previous_address.port())
                             || modified != *stale_modified
                     }
                 };
 
                 if is_current {
-                    self.address = address;
+                    self.address = SocketAddr::from(([127, 0, 0, 1], port));
                 }
             }
 
@@ -367,24 +376,24 @@ impl CommandResult {
 }
 
 pub struct TestClient {
-    data_dir: PathBuf,
+    runtime_dir: PathBuf,
 }
 
 impl TestClient {
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(runtime_dir: impl Into<PathBuf>) -> Self {
         Self {
-            data_dir: data_dir.into(),
+            runtime_dir: runtime_dir.into(),
         }
     }
 
     pub fn address(&self) -> SocketAddr {
-        let socket_path = socket_path(&self.data_dir);
-        read_socket_file(&socket_path)
-            .map(|(address, _)| address)
+        let port_path = port_path(&self.runtime_dir);
+        read_port_file(&port_path)
+            .map(|(port, _)| SocketAddr::from(([127, 0, 0, 1], port)))
             .unwrap_or_else(|err| {
                 panic!(
-                    "failed to read server address from {}: {err}",
-                    socket_path.display()
+                    "failed to read server port from {}: {err}",
+                    port_path.display()
                 )
             })
     }
@@ -620,21 +629,21 @@ impl Pty {
     }
 }
 
-fn socket_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("server").join("socket")
+fn port_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("port")
 }
 
-fn read_socket_file(path: &Path) -> io::Result<(SocketAddr, Option<SystemTime>)> {
+fn read_port_file(path: &Path) -> io::Result<(u16, Option<SystemTime>)> {
     let modified = fs::metadata(path)?.modified().ok();
     let contents = fs::read_to_string(path)?;
-    let address = contents.trim().parse().map_err(|err| {
+    let port = contents.trim().parse().map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid socket address in {}: {err}", path.display()),
+            format!("invalid port in {}: {err}", path.display()),
         )
     })?;
 
-    Ok((address, modified))
+    Ok((port, modified))
 }
 
 fn server_binary() -> PathBuf {

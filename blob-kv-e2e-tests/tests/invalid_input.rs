@@ -12,7 +12,7 @@ use predicates::prelude::*;
 #[test]
 fn malformed_commands_do_not_crash_the_cli() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     let invalid_commands = [
         "",
@@ -50,7 +50,7 @@ fn malformed_commands_do_not_crash_the_cli() {
 #[test]
 fn invalid_cli_arguments_fail_cleanly() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     let result = client.run_with_args(&["--not-a-real-option"]);
     result
@@ -81,7 +81,7 @@ fn server_rejects_a_malformed_protocol_request() {
     assert_eq!(header[1], 0x04, "expected the InvalidRequest status");
 
     // The server must remain usable after rejecting the malformed request.
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
     client
         .set("after-invalid-request", "still alive")
         .assert_success();

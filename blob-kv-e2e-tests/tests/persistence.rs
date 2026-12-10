@@ -11,7 +11,7 @@ fn values_survive_restart_with_same_data_dir() {
     let data_dir = server.data_dir().to_path_buf();
 
     {
-        let client = TestClient::new(server.data_dir());
+        let client = TestClient::new(server.runtime_dir());
 
         client.set("alpha", "one").assert_success();
         client.set("beta", "two").assert_success();
@@ -39,7 +39,7 @@ fn values_survive_restart_with_same_data_dir() {
     // Keep the first server (and therefore its temporary directory) alive
     // while the new server opens the same data directory.
     let restarted = TestServer::start_with_data_dir(&data_dir);
-    let client = TestClient::new(restarted.data_dir());
+    let client = TestClient::new(restarted.runtime_dir());
 
     let alpha = client.get("alpha");
     alpha
@@ -70,14 +70,14 @@ fn newly_written_values_survive_a_restart() {
     let mut server = TestServer::start();
 
     {
-        let client = TestClient::new(server.data_dir());
+        let client = TestClient::new(server.runtime_dir());
         client.set("first", "before").assert_success();
     }
 
     server.restart();
 
     {
-        let client = TestClient::new(server.data_dir());
+        let client = TestClient::new(server.runtime_dir());
         client
             .get("first")
             .assert_success()
@@ -87,7 +87,7 @@ fn newly_written_values_survive_a_restart() {
 
     server.restart();
 
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
     client
         .get("first")
         .assert_success()

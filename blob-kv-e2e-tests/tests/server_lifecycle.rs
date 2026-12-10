@@ -6,18 +6,22 @@ use common::{TestClient, TestServer};
 use predicates::prelude::*;
 
 #[test]
-fn server_can_bind_to_an_os_assigned_port_and_writes_socket_file() {
+fn server_can_bind_to_an_os_assigned_port_and_writes_port_file() {
     let server = TestServer::start();
     let address = server.address();
 
     assert_ne!(address.port(), 0);
 
-    let socket_path = server.data_dir().join("server").join("socket");
-    let socket = fs::read_to_string(&socket_path)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", socket_path.display()));
-    assert_eq!(socket.trim(), address.to_string());
+    let port_path = server.runtime_dir().join("port");
+    let port = fs::read_to_string(&port_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", port_path.display()));
+    assert_eq!(port, address.port().to_string());
+    assert!(
+        !server.data_dir().join("port").exists(),
+        "runtime port file was written to the data directory"
+    );
 
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
     client.set("port-zero", "works").assert_success();
     client
         .get("port-zero")
@@ -28,7 +32,7 @@ fn server_can_bind_to_an_os_assigned_port_and_writes_socket_file() {
 #[test]
 fn server_starts_and_serves_requests() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     assert_ne!(server.address().port(), 0);
 
@@ -43,7 +47,7 @@ fn server_starts_and_serves_requests() {
 fn server_does_not_serve_requests_after_shutdown() {
     let mut server = TestServer::start();
     let address = server.address();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("before-shutdown", "value").assert_success();
     server.stop();
@@ -63,13 +67,13 @@ fn server_does_not_serve_requests_after_shutdown() {
 #[test]
 fn server_can_restart_with_previous_data() {
     let mut server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("persisted", "yes").assert_success();
 
     server.restart();
 
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
     let result = client.get("persisted");
     result
         .assert_success()
@@ -80,7 +84,7 @@ fn server_can_restart_with_previous_data() {
 #[test]
 fn a_second_server_cannot_acquire_the_locked_log_file() {
     let mut server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("locked", "yes").assert_success();
 
@@ -115,7 +119,7 @@ fn a_second_server_cannot_acquire_the_locked_log_file() {
     // opened by a new server.
     server.stop();
     let reopened = TestServer::start_with_data_dir(server.data_dir());
-    let client = TestClient::new(reopened.data_dir());
+    let client = TestClient::new(reopened.runtime_dir());
     client
         .get("locked")
         .assert_success()

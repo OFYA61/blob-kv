@@ -6,7 +6,7 @@ use predicates::prelude::*;
 #[test]
 fn getting_a_missing_key_reports_key_not_found() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     let result = client.get("does-not-exist");
     result
@@ -18,7 +18,7 @@ fn getting_a_missing_key_reports_key_not_found() {
 #[test]
 fn deleting_a_missing_key_reports_key_not_found() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     let first_delete = client.del("does-not-exist");
     first_delete
@@ -42,7 +42,7 @@ fn deleting_a_missing_key_reports_key_not_found() {
 #[test]
 fn deleting_an_existing_key_twice_reports_missing_on_second_delete() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("temporary", "value").assert_success();
 

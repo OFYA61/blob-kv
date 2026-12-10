@@ -6,7 +6,7 @@ use predicates::prelude::*;
 #[test]
 fn set_get_and_delete_round_trip() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     let set = client.set("username", "alice");
     set.assert_success()
@@ -32,7 +32,7 @@ fn set_get_and_delete_round_trip() {
 #[test]
 fn empty_values_are_distinct_from_missing_keys() {
     let server = TestServer::start();
-    let client = TestClient::new(server.data_dir());
+    let client = TestClient::new(server.runtime_dir());
 
     client.set("empty", "").assert_success();
 
