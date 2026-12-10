@@ -799,6 +799,51 @@ mod test_log_manager {
     }
 
     #[test]
+    fn it_appends_and_scans_a_record_after_reopening_log_files() {
+        let dir = get_dir();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        for record in &create_records() {
+            manager.append(record).expect("Failed to append record");
+        }
+        drop(manager);
+
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let record = Record::new("after-reopen", "appended", RecordOp::Set).unwrap();
+
+        let entry = manager
+            .append(&record)
+            .expect("Failed to append record after reopening");
+        let fetched = manager
+            .scan_record(entry.log_index, entry.pos)
+            .expect("Failed to scan record appended after reopening");
+
+        assert_eq!(fetched, record);
+    }
+
+    #[test]
+    fn it_scans_records_from_inactive_log_files_after_reopening() {
+        let dir = get_dir();
+        let records = create_records();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        for record in &records {
+            manager.append(record).expect("Failed to append record");
+        }
+        drop(manager);
+
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+
+        for (record, (log_index, pos)) in records.iter().zip(expected_locations(&records)).take(3) {
+            assert_eq!(log_index, 0);
+            let fetched = manager
+                .scan_record(log_index, pos)
+                .expect("Failed to scan record from inactive log file");
+            assert_eq!(fetched, *record);
+        }
+    }
+
+    #[test]
     fn it_keeps_the_latest_index_entry_for_duplicate_keys() {
         let dir = get_dir();
         let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
