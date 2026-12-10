@@ -27,7 +27,7 @@ The project is built to explore database internals, persistent storage, network 
 The following is the list of subcrates:
 - **`blob-kv-cli`** - A binary application used to test and interact with the server.
 - **`blob-kv-client`** - A client library for connecting applications to the server.
-- **`blob-kv-e2e-tests`** - End-to-end tests that run the real server and CLI through a shared test harness.
+- **`blob-kv-e2e-tests`** - End-to-end tests that run the real server and connect through the `blob-kv-client` crate.
 - **`blob-kv-engine`** - The engine behind the key-value store. Handles reading and writing data to the append-only log.
 - **`blob-kv-protocol`** - Network protocol.
 - **`blob-kv-server`** - The key-value store server. Exposes the engine over the network.
@@ -65,8 +65,9 @@ docker compose down -v
 ### Local
 
 ```bash
-# Start the server
-cargo run --release -p blob-kv-server -- --data-dir ./data
+# The default runtime directory /run/blob-kv requires root, so use a
+# temporary writable runtime directory for local testing.
+cargo run --release -p blob-kv-server -- --data-dir ./data --runtime-dir /tmp/blob-kv
 
 # Start the CLI client
 cargo run --release -p blob-kv-cli
@@ -95,11 +96,14 @@ SET "key with whitespaces" 'value with whitespaces'
 | Argument | Environment variable | Description | Default |
 | --- | --- | --- | --- |
 | `--host` | `BLOB_KV_SERVER_HOST` | Address to bind the server to | `0.0.0.0` |
-| `--port` | `BLOB_KV_SERVER_PORT` | Port to listen on | `9999` |
+| `--port` | `BLOB_KV_SERVER_PORT` | Port to listen on; `0` picks an available port | `9999` |
 | `--data-dir` | `BLOB_KV_SERVER_DATA_DIR` | Path to the database data directory | `test-data` |
+| `--runtime-dir` | `BLOB_KV_SERVER_RUNTIME_DIR` | Directory for runtime files such as the port | `/run/blob-kv` |
 | `--max-log-file-size` | `BLOB_KV_SERVER_MAX_LOG_FILE_SIZE` | Maximum size of a log file in bytes | `268435456` (256 MiB) |
 
 Command-line arguments take precedence over environment variables.
+
+The default runtime directory, `/run/blob-kv`, requires root privileges. When running the server locally as a regular user, pass a writable directory `--runtime-dir`.
 
 ## Running tests
 

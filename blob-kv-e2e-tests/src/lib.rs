@@ -1,4 +1,4 @@
-//! End-to-end tests for the `blob-kv` server and CLI.
+//! End-to-end tests for the `blob-kv` server.
 //!
 //! The reusable test harness lives in `tests/common`, because it relies on the
 //! `CARGO_BIN_EXE_*` environment variables that Cargo provides to integration

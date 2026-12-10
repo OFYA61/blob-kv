@@ -2,8 +2,8 @@ mod common;
 
 use std::fs;
 
-use common::{TestClient, TestServer};
-use predicates::prelude::*;
+use blob_kv_protocol::Status;
+use common::TestServer;
 
 #[test]
 fn values_survive_restart_with_same_data_dir() {
@@ -11,14 +11,47 @@ fn values_survive_restart_with_same_data_dir() {
     let data_dir = server.data_dir().to_path_buf();
 
     {
-        let client = TestClient::new(server.address());
+        let mut client = server.client();
 
-        client.set("alpha", "one").assert_success();
-        client.set("beta", "two").assert_success();
-        client.set("gamma", "three").assert_success();
-        client.set("overwritten", "old").assert_success();
-        client.set("overwritten", "new").assert_success();
-        client.del("gamma").assert_success();
+        assert_eq!(
+            client
+                .set("alpha", "one")
+                .expect("failed to set alpha")
+                .status,
+            Status::Stored
+        );
+        assert_eq!(
+            client
+                .set("beta", "two")
+                .expect("failed to set beta")
+                .status,
+            Status::Stored
+        );
+        assert_eq!(
+            client
+                .set("gamma", "three")
+                .expect("failed to set gamma")
+                .status,
+            Status::Stored
+        );
+        assert_eq!(
+            client
+                .set("overwritten", "old")
+                .expect("failed to set old value")
+                .status,
+            Status::Stored
+        );
+        assert_eq!(
+            client
+                .set("overwritten", "new")
+                .expect("failed to overwrite value")
+                .status,
+            Status::Stored
+        );
+        assert_eq!(
+            client.del("gamma").expect("failed to delete gamma").status,
+            Status::Deleted
+        );
     }
 
     server.stop();
@@ -39,30 +72,25 @@ fn values_survive_restart_with_same_data_dir() {
     // Keep the first server (and therefore its temporary directory) alive
     // while the new server opens the same data directory.
     let restarted = TestServer::start_with_data_dir(&data_dir);
-    let client = TestClient::new(restarted.address());
+    let mut client = restarted.client();
 
-    let alpha = client.get("alpha");
-    alpha
-        .assert_success()
-        .assert_stdout(predicate::str::contains("one"));
-    assert_eq!(alpha.stdout(), "one");
+    let alpha = client.get("alpha").expect("failed to get alpha");
+    assert_eq!(alpha.status, Status::Ok);
+    assert_eq!(alpha.payload.as_deref(), Some("one"));
 
-    let beta = client.get("beta");
-    beta.assert_success()
-        .assert_stdout(predicate::str::contains("two"));
-    assert_eq!(beta.stdout(), "two");
+    let beta = client.get("beta").expect("failed to get beta");
+    assert_eq!(beta.status, Status::Ok);
+    assert_eq!(beta.payload.as_deref(), Some("two"));
 
-    let overwritten = client.get("overwritten");
-    overwritten
-        .assert_success()
-        .assert_stdout(predicate::str::contains("new"));
-    assert_eq!(overwritten.stdout(), "new");
+    let overwritten = client
+        .get("overwritten")
+        .expect("failed to get overwritten key");
+    assert_eq!(overwritten.status, Status::Ok);
+    assert_eq!(overwritten.payload.as_deref(), Some("new"));
 
-    let deleted = client.get("gamma");
-    deleted
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let deleted = client.get("gamma").expect("failed to get deleted key");
+    assert_eq!(deleted.status, Status::KeyNotFound);
+    assert_eq!(deleted.payload, None);
 }
 
 #[test]
@@ -70,30 +98,33 @@ fn newly_written_values_survive_a_restart() {
     let mut server = TestServer::start();
 
     {
-        let client = TestClient::new(server.address());
-        client.set("first", "before").assert_success();
+        let mut client = server.client();
+        let set = client.set("first", "before").expect("failed to set key");
+        assert_eq!(set.status, Status::Stored);
     }
 
     server.restart();
 
     {
-        let client = TestClient::new(server.address());
-        client
-            .get("first")
-            .assert_success()
-            .assert_stdout(predicate::str::contains("before"));
-        client.set("second", "after").assert_success();
+        let mut client = server.client();
+
+        let first = client.get("first").expect("failed to get first key");
+        assert_eq!(first.status, Status::Ok);
+        assert_eq!(first.payload.as_deref(), Some("before"));
+
+        let set = client.set("second", "after").expect("failed to set key");
+        assert_eq!(set.status, Status::Stored);
     }
 
     server.restart();
 
-    let client = TestClient::new(server.address());
-    client
-        .get("first")
-        .assert_success()
-        .assert_stdout(predicate::str::contains("before"));
-    client
-        .get("second")
-        .assert_success()
-        .assert_stdout(predicate::str::contains("after"));
+    let mut client = server.client();
+
+    let first = client.get("first").expect("failed to get first key");
+    assert_eq!(first.status, Status::Ok);
+    assert_eq!(first.payload.as_deref(), Some("before"));
+
+    let second = client.get("second").expect("failed to get second key");
+    assert_eq!(second.status, Status::Ok);
+    assert_eq!(second.payload.as_deref(), Some("after"));
 }

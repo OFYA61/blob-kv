@@ -3,7 +3,7 @@
 ## Overview
 
 - Rust workspace (edition 2024, resolver 3): a key-value store backed by an append-only log, exposed over TCP.
-- Unix-only: the engine and the e2e tests use `std::os::unix` and `libc`.
+- Unix-only: the engine uses `std::os::unix` and `libc`; the e2e harness uses `libc` to terminate the server.
 
 ## Workspace layout
 
@@ -14,7 +14,7 @@
 | `blob-kv-client` | lib | protocol | Blocking TCP client (`std::net::TcpStream`). |
 | `blob-kv-server` | bin | engine, protocol | Tokio TCP server exposing the engine. |
 | `blob-kv-cli` | bin | client | Interactive REPL client (chumsky parser, reedline line editor). |
-| `blob-kv-e2e-tests` | lib, 2 aliased bins, integration tests | client, engine, protocol | Runs the real server and CLI binaries. |
+| `blob-kv-e2e-tests` | lib, aliased bin, integration tests | client, engine, protocol | Runs the real server binary and connects with the client crate. |
 
 Dependency rules:
 
@@ -38,8 +38,8 @@ Dependency rules:
 
 - `main.rs` builds the config, then the `Engine`, then calls `server::run`. The engine is shared as `Arc<tokio::sync::Mutex<Engine>>`, with one tokio task per connection. Connections stay open for many requests.
 - A request that fails to parse gets an `InvalidRequest` response and the connection is closed.
-- Logging uses `tracing` and is controlled by `RUST_LOG` (for example `RUST_LOG=debug`). The CLI does not initialize a logger.
-- Defaults: port `9999`, data directory `test-data` (git-ignored). Flags and `BLOB_KV_SERVER_*` environment variables are listed in `README.md`.
+- Logging uses `tracing` and is controlled by `RUST_LOG` (for example `RUST_LOG=debug`). The CLI does not initialize a logger. E2E `TestServer` runs the server with `RUST_LOG=debug`.
+- Defaults: port `9999`, data directory `test-data` (git-ignored), runtime directory `/run/blob-kv`. The bound port is written to `<runtime-dir>/port`. Flags and `BLOB_KV_SERVER_*` environment variables are listed in `README.md`.
 
 ## Protocol and CLI
 
@@ -50,7 +50,7 @@ Dependency rules:
 
 - Build (release, as CI does): `cargo build --profile release`
 - Lint (as CI does; any warning fails the command): `cargo clippy --all-targets --profile release -- -D warnings`
-- Run the server: `cargo run --release -p blob-kv-server -- --data-dir ./data`
+- Run the server: `RUST_LOG=debug cargo run --release -p blob-kv-server -- --data-dir ./data --runtime-dir /tmp/blob-kv`
 - Run the CLI: `cargo run --release -p blob-kv-cli`
 - All tests: `cargo test --release --workspace`
 - One crate: `cargo test -p blob-kv-engine`
@@ -62,10 +62,9 @@ Dependency rules:
 
 ## Tests
 
-- Unit tests are inline `#[cfg(test)] mod` blocks in the source file. Engine and protocol tests are named `it_<behavior>`; engine tests use `tempfile` for data directories.
-- E2E tests live in `blob-kv-e2e-tests/tests/*.rs`, one file per behavior area. Each file starts with `mod common;` and uses `TestServer` and `TestClient` from `tests/common/mod.rs`.
-- `blob-kv-e2e-tests/Cargo.toml` compiles the real `blob-kv-server/src/main.rs` and `blob-kv-cli/src/main.rs` as `blob-kv-server-e2e` and `blob-kv-cli-e2e` (`[[bin]]` targets with `test = false`), so the tests always exercise the current sources.
-- Adding a dependency to `blob-kv-server` or `blob-kv-cli` also requires adding it to `blob-kv-e2e-tests/Cargo.toml`, otherwise the e2e build breaks.
-- `TestServer` starts the server on a free port with a temporary data directory and polls the TCP address until it accepts connections.
-- `TestClient` runs the CLI once per command through a pseudo-terminal, because reedline requires a terminal.
-- `TestClient` normalizes output: ANSI escapes are removed, the trailing `Aborted!` line is dropped from stdout, and reedline prompt lines (starting with `>`) are dropped from stderr.
+- Unit tests live in sibling `*_test.rs` files declared with `#[cfg(test)] mod <source>_test;`. Engine and protocol tests are named `it_<behavior>`; engine tests use `tempfile` for data directories.
+- E2E tests live in `blob-kv-e2e-tests/tests/*.rs`, one file per behavior area. Each file starts with `mod common;` and uses `TestServer` from `tests/common/mod.rs`.
+- `blob-kv-e2e-tests/Cargo.toml` compiles the real `blob-kv-server/src/main.rs` as `blob-kv-server-e2e` (a `[[bin]]` target with `test = false`), so the tests always exercise the current server sources.
+- Adding a dependency to `blob-kv-server` also requires adding it to `blob-kv-e2e-tests/Cargo.toml`, otherwise the e2e build breaks.
+- `TestServer` starts the server with `--port 0`, using `data/` and `runtime/` subdirectories of a temporary directory, reads the OS-assigned port from `<runtime-dir>/port`, and polls that address until it accepts connections.
+- Tests connect through `TestServer::client()`, which returns a `blob_kv_client::Client`, and assert directly on response `Status` and payloads.
