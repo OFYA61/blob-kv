@@ -97,7 +97,7 @@ impl LogManager {
             log_file_names
         );
 
-        // Keep track of the active log separatly
+        // Keep track of the active log seperatly
         let active_log_file_name = match log_file_names.pop() {
             Some(name) => name.clone(),
             None => String::from("000000.log"),
@@ -280,7 +280,7 @@ impl LogFile {
         let encoding = record.encode();
         let position = self.file.seek(io::SeekFrom::End(0))?;
         self.file.write_all(&encoding)?;
-
+        self.file.sync_data()?;
         self.size_in_bytes += record.encoded_size();
 
         Ok(position)
@@ -338,7 +338,7 @@ impl LogFile {
         self.file.read_exact_at(&mut len_buf, position)?;
 
         let len = u32::from_le_bytes(len_buf);
-        if self.file.metadata()?.size() - position < len as u64 {
+        if position > self.size_in_bytes || self.size_in_bytes - position < len as u64 {
             return Err(RecordScanError::UnexpectedEOF);
         }
 
@@ -390,7 +390,7 @@ pub enum RecordScanError {
     DecodingFailures(Vec<RecordDecodeFailure>),
     #[error("invalid log file index: {0:?}")]
     InvalidLogIndex(usize),
-    #[error("Enexpected EOF")]
+    #[error("Unexpected EOF")]
     UnexpectedEOF,
 }
 
