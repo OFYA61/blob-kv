@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{self, Seek, Write},
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
