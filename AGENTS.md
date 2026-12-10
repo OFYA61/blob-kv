@@ -62,7 +62,7 @@ Dependency rules:
 
 ## Tests
 
-- Unit tests are inline `#[cfg(test)] mod` blocks in the source file. Engine and protocol tests are named `it_<behavior>`; engine tests use `tempfile` for data directories.
+- Unit tests live in sibling `*_test.rs` files declared with `#[cfg(test)] mod <source>_test;`. Engine and protocol tests are named `it_<behavior>`; engine tests use `tempfile` for data directories.
 - E2E tests live in `blob-kv-e2e-tests/tests/*.rs`, one file per behavior area. Each file starts with `mod common;` and uses `TestServer` from `tests/common/mod.rs`.
 - `blob-kv-e2e-tests/Cargo.toml` compiles the real `blob-kv-server/src/main.rs` as `blob-kv-server-e2e` (a `[[bin]]` target with `test = false`), so the tests always exercise the current server sources.
 - Adding a dependency to `blob-kv-server` also requires adding it to `blob-kv-e2e-tests/Cargo.toml`, otherwise the e2e build breaks.
