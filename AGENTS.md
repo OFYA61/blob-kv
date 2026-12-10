@@ -38,7 +38,7 @@ Dependency rules:
 
 - `main.rs` builds the config, then the `Engine`, then calls `server::run`. The engine is shared as `Arc<tokio::sync::Mutex<Engine>>`, with one tokio task per connection. Connections stay open for many requests.
 - A request that fails to parse gets an `InvalidRequest` response and the connection is closed.
-- Logging uses `tracing` and is controlled by `RUST_LOG` (for example `RUST_LOG=debug`). The CLI does not initialize a logger.
+- Logging uses `tracing` and is controlled by `RUST_LOG` (for example `RUST_LOG=debug`). The CLI does not initialize a logger. E2E `TestServer` runs the server with `RUST_LOG=debug`.
 - Defaults: port `9999`, data directory `test-data` (git-ignored), runtime directory `/run/blob-kv`. The bound port is written to `<runtime-dir>/port`. Flags and `BLOB_KV_SERVER_*` environment variables are listed in `README.md`.
 
 ## Protocol and CLI
@@ -50,7 +50,7 @@ Dependency rules:
 
 - Build (release, as CI does): `cargo build --profile release`
 - Lint (as CI does; any warning fails the command): `cargo clippy --all-targets --profile release -- -D warnings`
-- Run the server: `cargo run --release -p blob-kv-server -- --data-dir ./data --runtime-dir /tmp/blob-kv`
+- Run the server: `RUST_LOG=debug cargo run --release -p blob-kv-server -- --data-dir ./data --runtime-dir /tmp/blob-kv`
 - Run the CLI: `cargo run --release -p blob-kv-cli`
 - All tests: `cargo test --release --workspace`
 - One crate: `cargo test -p blob-kv-engine`

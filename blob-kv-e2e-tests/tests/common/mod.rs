@@ -133,6 +133,7 @@ impl TestServer {
             .arg(&self.data_dir)
             .arg("--runtime-dir")
             .arg(self.runtime_dir())
+            .env("RUST_LOG", "debug")
             .current_dir(self.temp_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
