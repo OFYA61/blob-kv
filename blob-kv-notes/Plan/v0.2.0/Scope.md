@@ -12,9 +12,9 @@ These will contain an index of the immutable log files to speed up startup time.
 * SSTable for keys
 * manifest file
 * multiple levels of log files
-
 ### Implementation details
 * [[Multiple log files]]
 * [[Hint files]]
 * [[DB Engine Modifications]]
 * [[Data directory structure]]
+* [[Improve Testing Harness]]

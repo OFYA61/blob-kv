@@ -2,8 +2,9 @@ mod common;
 
 use std::{fs, net::TcpStream, time::Duration};
 
-use common::{TestClient, TestServer};
-use predicates::prelude::*;
+use blob_kv_client::{Client, Error as ClientError};
+use blob_kv_protocol::Status;
+use common::TestServer;
 
 #[test]
 fn server_can_bind_to_an_os_assigned_port_and_writes_port_file() {
@@ -21,43 +22,51 @@ fn server_can_bind_to_an_os_assigned_port_and_writes_port_file() {
         "runtime port file was written to the data directory"
     );
 
-    let client = TestClient::new(server.runtime_dir());
-    client.set("port-zero", "works").assert_success();
-    client
-        .get("port-zero")
-        .assert_success()
-        .assert_stdout(predicate::str::contains("works"));
+    let mut client = server.client();
+    let set = client.set("port-zero", "works").expect("failed to set key");
+    assert_eq!(set.status, Status::Stored);
+
+    let get = client.get("port-zero").expect("failed to get key");
+    assert_eq!(get.status, Status::Ok);
+    assert_eq!(get.payload.as_deref(), Some("works"));
 }
 
 #[test]
 fn server_starts_and_serves_requests() {
     let server = TestServer::start();
-    let client = TestClient::new(server.runtime_dir());
+    let mut client = server.client();
 
     assert_ne!(server.address().port(), 0);
 
-    client.set("lifecycle", "running").assert_success();
-    client
-        .get("lifecycle")
-        .assert_success()
-        .assert_stdout(predicate::str::contains("running"));
+    let set = client
+        .set("lifecycle", "running")
+        .expect("failed to set key");
+    assert_eq!(set.status, Status::Stored);
+
+    let get = client.get("lifecycle").expect("failed to get key");
+    assert_eq!(get.status, Status::Ok);
+    assert_eq!(get.payload.as_deref(), Some("running"));
 }
 
 #[test]
 fn server_does_not_serve_requests_after_shutdown() {
     let mut server = TestServer::start();
     let address = server.address();
-    let client = TestClient::new(server.runtime_dir());
 
-    client.set("before-shutdown", "value").assert_success();
+    {
+        let mut client = server.client();
+        let set = client
+            .set("before-shutdown", "value")
+            .expect("failed to set key");
+        assert_eq!(set.status, Status::Stored);
+    }
+
     server.stop();
 
-    let result = client.get("before-shutdown");
-    result
-        .assert_failure()
-        .assert_code(1)
-        .assert_stderr(predicate::str::contains("failed to connect"));
-
+    assert!(matches!(
+        Client::connect(&address.to_string()),
+        Err(ClientError::Connect { .. })
+    ));
     assert!(
         TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_err(),
         "server still accepted a connection after shutdown"
@@ -67,26 +76,28 @@ fn server_does_not_serve_requests_after_shutdown() {
 #[test]
 fn server_can_restart_with_previous_data() {
     let mut server = TestServer::start();
-    let client = TestClient::new(server.runtime_dir());
 
-    client.set("persisted", "yes").assert_success();
+    {
+        let mut client = server.client();
+        let set = client.set("persisted", "yes").expect("failed to set key");
+        assert_eq!(set.status, Status::Stored);
+    }
 
     server.restart();
 
-    let client = TestClient::new(server.runtime_dir());
-    let result = client.get("persisted");
-    result
-        .assert_success()
-        .assert_stdout(predicate::str::contains("yes"));
-    assert_eq!(result.stdout(), "yes");
+    let mut client = server.client();
+    let get = client.get("persisted").expect("failed to get key");
+    assert_eq!(get.status, Status::Ok);
+    assert_eq!(get.payload.as_deref(), Some("yes"));
 }
 
 #[test]
 fn a_second_server_cannot_acquire_the_locked_log_file() {
     let mut server = TestServer::start();
-    let client = TestClient::new(server.runtime_dir());
+    let mut client = server.client();
 
-    client.set("locked", "yes").assert_success();
+    let set = client.set("locked", "yes").expect("failed to set key");
+    assert_eq!(set.status, Status::Stored);
 
     let err = match TestServer::try_start_with_data_dir(server.data_dir()) {
         Ok(second) => panic!("second server unexpectedly started on {}", second.address()),
@@ -110,18 +121,17 @@ fn a_second_server_cannot_acquire_the_locked_log_file() {
     );
 
     // The failed second server must not affect the running one.
-    client
-        .get("locked")
-        .assert_success()
-        .assert_stdout(predicate::str::contains("yes"));
+    let get = client.get("locked").expect("failed to get key");
+    assert_eq!(get.status, Status::Ok);
+    assert_eq!(get.payload.as_deref(), Some("yes"));
 
     // Once the first server stops, the lock is released and the log can be
     // opened by a new server.
     server.stop();
     let reopened = TestServer::start_with_data_dir(server.data_dir());
-    let client = TestClient::new(reopened.runtime_dir());
-    client
-        .get("locked")
-        .assert_success()
-        .assert_stdout(predicate::str::contains("yes"));
+    let mut client = reopened.client();
+
+    let get = client.get("locked").expect("failed to get key");
+    assert_eq!(get.status, Status::Ok);
+    assert_eq!(get.payload.as_deref(), Some("yes"));
 }

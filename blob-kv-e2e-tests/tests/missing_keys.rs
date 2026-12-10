@@ -1,66 +1,57 @@
 mod common;
 
-use common::{TestClient, TestServer};
-use predicates::prelude::*;
+use blob_kv_protocol::Status;
+use common::TestServer;
 
 #[test]
 fn getting_a_missing_key_reports_key_not_found() {
     let server = TestServer::start();
-    let client = TestClient::new(server.runtime_dir());
+    let mut client = server.client();
 
-    let result = client.get("does-not-exist");
-    result
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let response = client.get("does-not-exist").expect("failed to get key");
+    assert_eq!(response.status, Status::KeyNotFound);
+    assert_eq!(response.payload, None);
 }
 
 #[test]
 fn deleting_a_missing_key_reports_key_not_found() {
     let server = TestServer::start();
-    let client = TestClient::new(server.runtime_dir());
+    let mut client = server.client();
 
-    let first_delete = client.del("does-not-exist");
-    first_delete
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let first_delete = client
+        .del("does-not-exist")
+        .expect("failed to delete missing key");
+    assert_eq!(first_delete.status, Status::KeyNotFound);
+    assert_eq!(first_delete.payload, None);
 
-    // Deletion of a missing key is idempotent and does not crash the CLI.
-    let second_delete = client.del("does-not-exist");
-    second_delete
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let second_delete = client
+        .del("does-not-exist")
+        .expect("failed to delete missing key again");
+    assert_eq!(second_delete.status, Status::KeyNotFound);
+    assert_eq!(second_delete.payload, None);
 
-    client
-        .get("does-not-exist")
-        .assert_success()
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let get = client.get("does-not-exist").expect("failed to get key");
+    assert_eq!(get.status, Status::KeyNotFound);
+    assert_eq!(get.payload, None);
 }
 
 #[test]
 fn deleting_an_existing_key_twice_reports_missing_on_second_delete() {
     let server = TestServer::start();
-    let client = TestClient::new(server.runtime_dir());
+    let mut client = server.client();
 
-    client.set("temporary", "value").assert_success();
+    let set = client.set("temporary", "value").expect("failed to set key");
+    assert_eq!(set.status, Status::Stored);
 
-    let first_delete = client.del("temporary");
-    first_delete
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::is_empty());
+    let first_delete = client.del("temporary").expect("failed to delete key");
+    assert_eq!(first_delete.status, Status::Deleted);
+    assert_eq!(first_delete.payload, None);
 
-    let second_delete = client.del("temporary");
-    second_delete
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let second_delete = client.del("temporary").expect("failed to delete key again");
+    assert_eq!(second_delete.status, Status::KeyNotFound);
+    assert_eq!(second_delete.payload, None);
 
-    client
-        .get("temporary")
-        .assert_success()
-        .assert_stdout(predicate::str::is_empty())
-        .assert_stderr(predicate::str::contains("error: KeyNotFound"));
+    let get = client.get("temporary").expect("failed to get deleted key");
+    assert_eq!(get.status, Status::KeyNotFound);
+    assert_eq!(get.payload, None);
 }
