@@ -64,8 +64,7 @@ impl Engine {
     pub fn del(&mut self, key: &str) -> Result<bool, EngineDelError> {
         tracing::debug!(key, "Deleting value for key");
 
-        let index_record = self.index.del(key);
-        if index_record.is_none() {
+        if !self.index.contains_key(key) {
             tracing::debug!(key, "Key not present");
             return Ok(false);
         }
@@ -77,11 +76,9 @@ impl Engine {
                 "Failed to append delete record to log, adding key back to index with error '{:?}'",
                 e
             );
-            if let Some(index_record) = index_record {
-                self.index.add(key, index_record);
-            }
             return Err(e.into());
         }
+        self.index.del(key);
 
         tracing::debug!(key, "Deleted value for key");
         Ok(true)
