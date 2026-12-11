@@ -9,7 +9,7 @@ use bon::Builder;
 
 use crate::{
     index::{IndexEntry, IndexManager},
-    record::{Record, RecordDecodeError, RecordOp},
+    record::{LogRecord, RecordDecodeError, RecordOp},
 };
 
 const HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
@@ -56,7 +56,6 @@ pub struct RotatedLog {
 pub struct AppendResult {
     pub index_entry: IndexEntry,
     /// Populated when the active log was rotated during the append.
-    #[allow(dead_code)] // TODO: Remove in follow up changes when generating hint file
     pub rotated_log: Option<RotatedLog>,
 }
 
@@ -160,7 +159,7 @@ impl LogManager {
         Ok(index_manager)
     }
 
-    pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<Record, RecordScanError> {
+    pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<LogRecord, RecordScanError> {
         tracing::debug!(log_index = log_index, pos = pos, "Scanning record");
         if log_index == self.inactive_logs.len() {
             tracing::debug!(
@@ -192,7 +191,7 @@ impl LogManager {
         }
     }
 
-    pub fn append(&mut self, record: &Record) -> Result<AppendResult, LogFileInitError> {
+    pub fn append(&mut self, record: &LogRecord) -> Result<AppendResult, LogFileInitError> {
         tracing::debug!(
             key = record.key.as_str(),
             op = record.op.to_string(),
@@ -248,7 +247,7 @@ impl LogManager {
 }
 
 #[derive(Debug)]
-struct LogFile {
+pub struct LogFile {
     file: fs::File,
     path: PathBuf,
     index: usize,
@@ -257,7 +256,7 @@ struct LogFile {
 }
 
 impl LogFile {
-    fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
+    pub fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
         let exists = path.exists();
 
         let mut file = fs::OpenOptions::new()
@@ -300,7 +299,7 @@ impl LogFile {
         })
     }
 
-    fn append(&mut self, record: &Record) -> io::Result<u64> {
+    fn append(&mut self, record: &LogRecord) -> io::Result<u64> {
         assert!(!self.read_only);
 
         let encoding = record.encode();
@@ -312,14 +311,14 @@ impl LogFile {
         Ok(position)
     }
 
-    fn populate_index(&self, index: &mut IndexManager) -> Result<(), RecordScanError> {
+    pub fn populate_index(&self, index: &mut IndexManager) -> Result<(), RecordScanError> {
         let file_size = self.file.metadata()?.len();
         let mut offset = HEADER_LENGTH as u64;
         let mut decode_failures = Vec::new();
 
         while offset < file_size {
             let bytes = self.scan_record_bytes(offset)?;
-            let record = match Record::decode(&bytes) {
+            let record = match LogRecord::decode(&bytes) {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::error!(
@@ -354,8 +353,8 @@ impl LogFile {
         Ok(())
     }
 
-    fn scan_record(&self, position: u64) -> Result<Record, RecordScanError> {
-        let record = Record::decode(&self.scan_record_bytes(position)?)?;
+    fn scan_record(&self, position: u64) -> Result<LogRecord, RecordScanError> {
+        let record = LogRecord::decode(&self.scan_record_bytes(position)?)?;
         Ok(record)
     }
 

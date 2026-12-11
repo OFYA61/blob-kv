@@ -1,4 +1,5 @@
 mod engine;
+mod hint;
 mod index;
 mod log;
 mod record;

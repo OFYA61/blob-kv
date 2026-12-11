@@ -1,9 +1,10 @@
 use bon::Builder;
 
 use crate::{
-    index::IndexManager,
+    hint,
+    index::{IndexEntry, IndexManager},
     log::{LogConfig, LogFileInitError, LogManager, LogManagerInitError, RecordScanError},
-    record::{Record, RecordCreateError, RecordOp},
+    record::{LogRecord, RecordCreateError, RecordOp},
 };
 
 #[derive(Debug, Builder)]
@@ -43,9 +44,9 @@ impl Engine {
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), EngineSetError> {
         tracing::debug!(key, "Setting value for key: {}", value);
 
-        let record = Record::new(key, value, RecordOp::Set)?;
-        match self.log_manager.append(&record) {
-            Ok(result) => self.index.add(key, result.index_entry),
+        let record = LogRecord::new(key, value, RecordOp::Set)?;
+        match self.append_log(record) {
+            Ok(index_entry) => self.index.add(key, index_entry),
             Err(err) => {
                 tracing::error!(
                     key,
@@ -69,8 +70,8 @@ impl Engine {
             return Ok(false);
         }
 
-        let del_record = Record::new(key, "", RecordOp::Del)?;
-        if let Err(e) = self.log_manager.append(&del_record) {
+        let del_record = LogRecord::new(key, "", RecordOp::Del)?;
+        if let Err(e) = self.append_log(del_record) {
             tracing::error!(
                 key,
                 "Failed to append delete record to log, adding key back to index with error '{:?}'",
@@ -82,6 +83,16 @@ impl Engine {
 
         tracing::debug!(key, "Deleted value for key");
         Ok(true)
+    }
+
+    fn append_log(&mut self, record: LogRecord) -> Result<IndexEntry, LogFileInitError> {
+        let result = self.log_manager.append(&record)?;
+
+        if let Some(rotated_log) = result.rotated_log {
+            hint::generate_hint_file(rotated_log);
+        }
+
+        Ok(result.index_entry)
     }
 }
 
