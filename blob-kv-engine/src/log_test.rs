@@ -331,14 +331,28 @@ mod test_log_manager {
         let records = create_records();
         let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
-        for record in &records {
-            manager.append(record).expect("Failed to append record");
-        }
+        let results: Vec<_> = records
+            .iter()
+            .map(|record| manager.append(record).expect("Failed to append record"))
+            .collect();
 
         let log_dir = dir.path().join("logs");
         assert!(log_dir.join("000000.log").is_file());
         assert!(log_dir.join("000001.log").is_file());
         assert!(!log_dir.join("000002.log").exists());
+
+        assert!(
+            results[..3]
+                .iter()
+                .all(|result| result.rotated_log.is_none())
+        );
+        let rotated_log = results[3]
+            .rotated_log
+            .as_ref()
+            .expect("Expected a rotated log");
+        assert_eq!(rotated_log.index, 0);
+        assert_eq!(rotated_log.path, log_dir.join("000000.log"));
+        assert!(results[4].rotated_log.is_none());
 
         let index = manager.generate_index().expect("Failed to generate index");
 
@@ -357,17 +371,31 @@ mod test_log_manager {
         let first = Record::new("first", "one", RecordOp::Set).unwrap();
         let second = Record::new("second", "two", RecordOp::Set).unwrap();
 
-        let first_entry = manager
+        let first_result = manager
             .append(&first)
             .expect("Failed to append first record");
-        let second_entry = manager
+        let second_result = manager
             .append(&second)
             .expect("Failed to append second record");
 
-        assert_eq!(first_entry.log_index, 1);
-        assert_eq!(second_entry.log_index, 2);
+        assert_eq!(first_result.index_entry.log_index, 1);
+        assert_eq!(second_result.index_entry.log_index, 2);
 
         let log_dir = dir.path().join("logs");
+
+        let first_rotated_log = first_result
+            .rotated_log
+            .as_ref()
+            .expect("Expected a rotated log after the first append");
+        assert_eq!(first_rotated_log.index, 0);
+        assert_eq!(first_rotated_log.path, log_dir.join("000005.log"));
+
+        let second_rotated_log = second_result
+            .rotated_log
+            .as_ref()
+            .expect("Expected a rotated log after the second append");
+        assert_eq!(second_rotated_log.index, 1);
+        assert_eq!(second_rotated_log.path, log_dir.join("000006.log"));
         assert!(log_dir.join("000005.log").is_file());
         assert!(log_dir.join("000006.log").is_file());
         assert!(log_dir.join("000007.log").is_file());
@@ -411,7 +439,8 @@ mod test_log_manager {
 
         let entry = manager
             .append(&record)
-            .expect("Failed to append record after reopening");
+            .expect("Failed to append record after reopening")
+            .index_entry;
         let fetched = manager
             .scan_record(entry.log_index, entry.pos)
             .expect("Failed to scan record appended after reopening");
@@ -454,7 +483,8 @@ mod test_log_manager {
             .expect("Failed to append first record");
         let latest = manager
             .append(&second)
-            .expect("Failed to append second record");
+            .expect("Failed to append second record")
+            .index_entry;
 
         let index = manager.generate_index().expect("Failed to generate index");
         assert_index_entry(&index, "key", latest.log_index, latest.pos);

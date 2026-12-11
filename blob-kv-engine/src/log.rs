@@ -47,6 +47,19 @@ pub struct LogConfig {
     max_log_file_size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatedLog {
+    pub index: usize,
+    pub path: PathBuf,
+}
+
+pub struct AppendResult {
+    pub index_entry: IndexEntry,
+    /// Populated when the active log was rotated during the append.
+    #[allow(dead_code)] // TODO: Remove in follow up changes when generating hint file
+    pub rotated_log: Option<RotatedLog>,
+}
+
 pub struct LogManager {
     active_log: LogFile,
     inactive_logs: Vec<LogFile>,
@@ -179,12 +192,14 @@ impl LogManager {
         }
     }
 
-    pub fn append(&mut self, record: &Record) -> Result<IndexEntry, LogFileInitError> {
+    pub fn append(&mut self, record: &Record) -> Result<AppendResult, LogFileInitError> {
         tracing::debug!(
             key = record.key.as_str(),
             op = record.op.to_string(),
             "Record append initiated"
         );
+
+        let rotated_log;
 
         if self.config.max_log_file_size < record.encoded_size() + self.active_log.size_in_bytes {
             tracing::info!(
@@ -206,8 +221,16 @@ impl LogManager {
             self.active_log.file.unlock()?;
             self.active_log = new_active_log;
             let new_inactive_log = LogFile::init(old_active_log_path, true, self.active_log_index)?;
+
+            rotated_log = Some(RotatedLog {
+                index: new_inactive_log.index,
+                path: new_inactive_log.path.clone(),
+            });
+
             self.inactive_logs.push(new_inactive_log);
             self.active_log_index += 1;
+        } else {
+            rotated_log = None;
         }
 
         let pos = self.active_log.append(record)?;
@@ -217,7 +240,10 @@ impl LogManager {
             "Record appended"
         );
 
-        Ok(IndexEntry::new(self.active_log_index, pos))
+        Ok(AppendResult {
+            index_entry: IndexEntry::new(self.active_log_index, pos),
+            rotated_log,
+        })
     }
 }
 

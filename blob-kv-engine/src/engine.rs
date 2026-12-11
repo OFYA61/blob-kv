@@ -45,7 +45,7 @@ impl Engine {
 
         let record = Record::new(key, value, RecordOp::Set)?;
         match self.log_manager.append(&record) {
-            Ok(entry) => self.index.add(key, entry),
+            Ok(result) => self.index.add(key, result.index_entry),
             Err(err) => {
                 tracing::error!(
                     key,
