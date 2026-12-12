@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 
 pub struct IndexEntry {
     pub log_index: usize,
@@ -36,5 +36,18 @@ impl IndexManager {
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.index.contains_key(key)
+    }
+
+    pub fn merge(&mut self, other: IndexManager) {
+        self.index.extend(other.index);
+    }
+}
+
+impl<'a> IntoIterator for &'a IndexManager {
+    type Item = (&'a String, &'a IndexEntry);
+    type IntoIter = hash_map::Iter<'a, String, IndexEntry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.index.iter()
     }
 }

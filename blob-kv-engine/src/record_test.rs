@@ -1,8 +1,10 @@
+use super::*;
+
 #[cfg(test)]
 mod test_log_record {
     use std::assert_matches;
 
-    use super::super::*;
+    use super::*;
 
     /// Encoding for
     /// ```
@@ -180,7 +182,7 @@ mod test_log_record {
 mod test_hint_record {
     use std::assert_matches;
 
-    use super::super::*;
+    use super::*;
 
     /// Encoding for
     /// ```

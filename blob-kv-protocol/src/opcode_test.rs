@@ -1,6 +1,8 @@
+use super::*;
+
 #[cfg(test)]
 mod test {
-    use super::super::*;
+    use super::*;
 
     #[test]
     fn it_decodes_all_opcodes() {

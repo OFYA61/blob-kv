@@ -3,10 +3,9 @@ use std::path::PathBuf;
 use bon::Builder;
 
 use crate::{
-    hint,
     index::{IndexEntry, IndexManager},
     log::{
-        DEFAULT_MAX_LOG_FILE_SIZE, LogConfig, LogFileInitError, LogManager, LogManagerInitError,
+        LOG_FILE_DEFAULT_MAX_SIZE, LogConfig, LogFileInitError, LogManager, LogManagerInitError,
         RecordScanError,
     },
     record::{LogRecord, RecordCreateError, RecordOp},
@@ -17,7 +16,7 @@ pub struct EngineConfig {
     data_dir: PathBuf,
 
     /// Maximum size of a log file in bytes.
-    #[builder(default = DEFAULT_MAX_LOG_FILE_SIZE)]
+    #[builder(default = LOG_FILE_DEFAULT_MAX_SIZE)]
     max_log_file_size: u64,
 }
 
@@ -40,6 +39,7 @@ impl Engine {
         tracing::debug!("Engine initiating {:?}", config);
 
         let log_manager = LogManager::init(config.log_config())?;
+
         let index = log_manager.generate_index()?;
 
         tracing::debug!("Engine initiated");
@@ -102,19 +102,13 @@ impl Engine {
     }
 
     fn append_log(&mut self, record: LogRecord) -> Result<IndexEntry, LogFileInitError> {
-        let result = self.log_manager.append(&record)?;
-
-        if let Some(rotated_log) = result.rotated_log {
-            hint::generate_hint_file(rotated_log);
-        }
-
-        Ok(result.index_entry)
+        Ok(self.log_manager.append(&record)?.index_entry)
     }
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum EngineInitError {
-    #[error("failed to initialize log: {0:?}")]
+    #[error("failed to initialize log manager: {0:?}")]
     LogInit(#[from] LogManagerInitError),
     #[error("failed to scan log: {0:?}")]
     LogScan(#[from] RecordScanError),

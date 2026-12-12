@@ -3,35 +3,36 @@ use std::{
     io::{self, Seek, Write},
     os::unix::fs::FileExt,
     path::PathBuf,
+    thread,
 };
 
 use bon::Builder;
 
 use crate::{
     index::{IndexEntry, IndexManager},
-    record::{LogRecord, RecordDecodeError, RecordOp},
+    record::{HintRecord, LogRecord, RecordDecodeError, RecordOp},
 };
 
-const HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
-const MAGIC_BYTES: [u8; 8] = [0x52, 0x55, 0x53, 0x54, 0x4B, 0x56, 0x44, 0x42];
-const VERSION_BYTES_START: usize = MAGIC_BYTES.len();
-const VERSION_BYTES_LENGTH: usize = 2;
-const VERSION_EXPECTED: u16 = 1;
-pub const DEFAULT_MAX_LOG_FILE_SIZE: u64 = 256 * 1024 * 1024;
-const DEFAULT_HEADER: [u8; HEADER_LENGTH] = {
-    let mut header = [0u8; HEADER_LENGTH];
+const LOG_FILE_HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
+const LOG_FILE_MAGIC_BYTES: [u8; 8] = [0x52, 0x55, 0x53, 0x54, 0x4B, 0x56, 0x44, 0x42];
+const LOG_FILE_VERSION_BYTES_START: usize = LOG_FILE_MAGIC_BYTES.len();
+const LOG_FILE_VERSION_BYTES_LENGTH: usize = 2;
+const LOG_FILE_VERSION_EXPECTED: u16 = 1;
+pub const LOG_FILE_DEFAULT_MAX_SIZE: u64 = 256 * 1024 * 1024;
+const LOG_FILE_DEFAULT_HEADER: [u8; LOG_FILE_HEADER_LENGTH] = {
+    let mut header = [0u8; LOG_FILE_HEADER_LENGTH];
 
     let mut i = 0;
-    while i < MAGIC_BYTES.len() {
-        header[i] = MAGIC_BYTES[i];
+    while i < LOG_FILE_MAGIC_BYTES.len() {
+        header[i] = LOG_FILE_MAGIC_BYTES[i];
         i += 1;
     }
 
-    let version = VERSION_EXPECTED.to_le_bytes();
+    let version = LOG_FILE_VERSION_EXPECTED.to_le_bytes();
 
     i = 0;
-    while i < VERSION_BYTES_LENGTH {
-        header[VERSION_BYTES_START + i] = version[i];
+    while i < LOG_FILE_VERSION_BYTES_LENGTH {
+        header[LOG_FILE_VERSION_BYTES_START + i] = version[i];
         i += 1;
     }
 
@@ -44,16 +45,8 @@ pub struct LogConfig {
     max_log_file_size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RotatedLog {
-    pub index: usize,
-    pub path: PathBuf,
-}
-
 pub struct AppendResult {
     pub index_entry: IndexEntry,
-    /// Populated when the active log was rotated during the append.
-    pub rotated_log: Option<RotatedLog>,
 }
 
 pub struct LogManager {
@@ -77,14 +70,18 @@ impl LogManager {
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name();
+                let name = name.to_string_lossy();
+
+                if name.ends_with(".hint") {
+                    return false;
+                }
+
                 let keep = name.len() == 10
-                    && name.to_string_lossy().ends_with(".log")
-                    && name.to_string_lossy()[..6]
-                        .chars()
-                        .all(|c| c.is_ascii_digit());
+                    && name.ends_with(".log")
+                    && name[..6].chars().all(|c| c.is_ascii_digit());
 
                 if !keep {
-                    tracing::error!(file = name.to_str(), "Invalid log file name format");
+                    tracing::error!(file = name.as_ref(), "Invalid log file name format");
                 }
 
                 keep
@@ -144,14 +141,14 @@ impl LogManager {
                 path = log_file.path.to_str(),
                 "Scanning inactive log file"
             );
-            log_file.populate_index(&mut index_manager)?;
+            log_file.populate_index(&mut index_manager, false)?;
         }
 
         tracing::info!(
             path = self.active_log.path.to_str(),
             "Scanning active log file"
         );
-        self.active_log.populate_index(&mut index_manager)?;
+        self.active_log.populate_index(&mut index_manager, false)?;
 
         tracing::info!(
             log_dir = self.config.log_dir.to_str(),
@@ -199,9 +196,9 @@ impl LogManager {
             "Record append initiated"
         );
 
-        let rotated_log;
-
-        if self.config.max_log_file_size < record.encoded_size() + self.active_log.size_in_bytes {
+        if self.config.max_log_file_size
+            < record.encoded_size() + self.active_log.file.size_in_bytes
+        {
             tracing::info!(
                 max_log_file_size = self.config.max_log_file_size,
                 "Maximum log file size exceeded"
@@ -218,19 +215,12 @@ impl LogManager {
                 path = old_active_log_path.to_str(),
                 "Marking current log as inactive"
             );
-            self.active_log.file.unlock()?;
             self.active_log = new_active_log;
             let new_inactive_log = LogFile::init(old_active_log_path, true, self.active_log_index)?;
 
-            rotated_log = Some(RotatedLog {
-                index: new_inactive_log.index,
-                path: new_inactive_log.path.clone(),
-            });
-
+            HintFile::generate_hint_file_for_log(&new_inactive_log);
             self.inactive_logs.push(new_inactive_log);
             self.active_log_index += 1;
-        } else {
-            rotated_log = None;
         }
 
         let pos = self.active_log.append(record)?;
@@ -242,52 +232,44 @@ impl LogManager {
 
         Ok(AppendResult {
             index_entry: IndexEntry::new(self.active_log_index, pos),
-            rotated_log,
         })
     }
 }
 
 #[derive(Debug)]
-pub struct LogFile {
-    file: fs::File,
+struct LogFile {
+    file: File,
     path: PathBuf,
     index: usize,
     read_only: bool,
-    size_in_bytes: u64,
 }
 
 impl LogFile {
-    pub fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
+    fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
         let exists = path.exists();
 
-        let mut file = fs::OpenOptions::new()
-            .create(!read_only)
-            .read(true)
-            .append(!read_only)
-            .open(&path)?;
-        file.try_lock()?;
+        let mut file = File::open(&path, read_only)?;
 
         if exists {
-            let mut header_buf = [0u8; HEADER_LENGTH];
+            let mut header_buf = [0u8; LOG_FILE_HEADER_LENGTH];
             file.read_exact_at(&mut header_buf, 0)?;
 
-            if !header_buf[0..8].eq(&MAGIC_BYTES) {
+            if !header_buf[0..8].eq(&LOG_FILE_MAGIC_BYTES) {
                 return Err(LogFileInitError::InvalidMagic);
             }
 
             let version = u16::from_le_bytes(
-                header_buf[VERSION_BYTES_START..VERSION_BYTES_START + VERSION_BYTES_LENGTH]
+                header_buf[LOG_FILE_VERSION_BYTES_START
+                    ..LOG_FILE_VERSION_BYTES_START + LOG_FILE_VERSION_BYTES_LENGTH]
                     .try_into()
                     .unwrap(),
             );
-            if version != VERSION_EXPECTED {
+            if version != LOG_FILE_VERSION_EXPECTED {
                 return Err(LogFileInitError::InvalidVersion(version));
             }
         } else {
-            file.write_all(&DEFAULT_HEADER)?;
+            file.append_buf(&LOG_FILE_DEFAULT_HEADER)?;
         }
-
-        let size_in_bytes = fs::metadata(&path)?.len();
 
         tracing::debug!(path = path.to_str(), write = !read_only, "Log file opened");
 
@@ -296,29 +278,61 @@ impl LogFile {
             read_only,
             index,
             path,
-            size_in_bytes,
         })
     }
 
     fn append(&mut self, record: &LogRecord) -> io::Result<u64> {
         assert!(!self.read_only);
-
-        let encoding = record.encode();
-        let position = self.file.seek(io::SeekFrom::End(0))?;
-        self.file.write_all(&encoding)?;
-        self.file.sync_data()?;
-        self.size_in_bytes += record.encoded_size();
-
+        let position = self.file.append_buf(&record.encode())?;
         Ok(position)
     }
 
-    pub fn populate_index(&self, index: &mut IndexManager) -> Result<(), RecordScanError> {
-        let file_size = self.file.metadata()?.len();
-        let mut offset = HEADER_LENGTH as u64;
+    fn populate_index(
+        &self,
+        index: &mut IndexManager,
+        skip_hint_file: bool,
+    ) -> Result<(), RecordScanError> {
+        if !skip_hint_file {
+            match HintFile::open_for_log_file(self) {
+                Ok(Some(file)) => match file.get_index() {
+                    Ok(hint_index) => {
+                        index.merge(hint_index);
+                        tracing::info!(
+                            log_path = self.path.to_str(),
+                            "Got index from hint file generated for the log"
+                        );
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            log_path = self.path.to_str(),
+                            ?err,
+                            "Error while reading index from hint file, falling back to reading it from the log file"
+                        );
+                    }
+                },
+                Ok(None) => {
+                    tracing::debug!(
+                        log_path = self.path.to_str(),
+                        "No hint file found for log, reading log file"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        log_path = self.path.to_str(),
+                        ?err,
+                        "Failed to open hint file for log, reading log file"
+                    );
+                }
+            };
+        }
+
+        let file_size = self.file.size_in_bytes;
+        let mut offset = LOG_FILE_HEADER_LENGTH as u64;
         let mut decode_failures = Vec::new();
 
         while offset < file_size {
-            let bytes = self.scan_record_bytes(offset)?;
+            let bytes = self.file.scan_record_bytes_at(offset)?;
             let record = match LogRecord::decode(&bytes) {
                 Ok(r) => r,
                 Err(err) => {
@@ -354,24 +368,9 @@ impl LogFile {
         Ok(())
     }
 
-    fn scan_record(&self, position: u64) -> Result<LogRecord, RecordScanError> {
-        let record = LogRecord::decode(&self.scan_record_bytes(position)?)?;
+    fn scan_record(&self, pos: u64) -> Result<LogRecord, RecordScanError> {
+        let record = LogRecord::decode(&self.file.scan_record_bytes_at(pos)?)?;
         Ok(record)
-    }
-
-    fn scan_record_bytes(&self, position: u64) -> Result<Vec<u8>, RecordScanError> {
-        let mut len_buf = [0u8; 4];
-        self.file.read_exact_at(&mut len_buf, position)?;
-
-        let len = u32::from_le_bytes(len_buf);
-        if position > self.size_in_bytes || self.size_in_bytes - position < len as u64 {
-            return Err(RecordScanError::UnexpectedEOF);
-        }
-
-        let mut buffer = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut buffer, position)?;
-
-        Ok(buffer)
     }
 
     fn next_log_index(&self) -> Result<usize, LogFileInitError> {
@@ -381,6 +380,219 @@ impl LogFile {
             .and_then(|name| name.parse::<usize>().ok())
             .and_then(|index| index.checked_add(1))
             .ok_or_else(|| LogFileInitError::InvalidFileName(self.path.clone()))
+    }
+
+    fn get_hint_file_path(&self) -> Result<PathBuf, HintFileNameDeductionFromLogError> {
+        let log_dir = match self.path.parent() {
+            Some(path) => path,
+            None => {
+                tracing::error!("");
+                return Err(HintFileNameDeductionFromLogError::LogHasNoParentFolder);
+            }
+        };
+
+        let file_stem = match self.path.file_stem() {
+            Some(stem) => stem,
+            None => {
+                tracing::error!("Return proper error when file stem cannot be gotten");
+                return Err(HintFileNameDeductionFromLogError::FailedToGetLogFileStem);
+            }
+        };
+
+        let hint_file_name = format!("{}.hint", file_stem.to_string_lossy());
+        Ok(log_dir.join(hint_file_name))
+    }
+}
+
+#[derive(Debug)]
+struct HintFile {
+    file: File,
+    index: usize,
+}
+
+impl HintFile {
+    fn create_for_log_file(log_file: &LogFile) -> Result<Self, HintFileOpenError> {
+        let file = File::create(&log_file.get_hint_file_path()?)?;
+        let index = log_file.index;
+        Ok(Self { file, index })
+    }
+
+    fn open_for_log_file(log_file: &LogFile) -> Result<Option<Self>, HintFileOpenError> {
+        let path = log_file.get_hint_file_path()?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let file = File::open(&path, true)?;
+        let index = log_file.index;
+        Ok(Some(Self { file, index }))
+    }
+
+    #[cfg(test)]
+    fn open(path: &PathBuf, index: usize) -> Result<Self, HintFileOpenError> {
+        let file = File::open(path, true)?;
+        Ok(Self { file, index })
+    }
+
+    fn get_index(&self) -> Result<IndexManager, RecordScanError> {
+        let mut index = IndexManager::new();
+
+        let file_size = self.file.size_in_bytes;
+        let mut offset = 0;
+
+        while offset < file_size {
+            let bytes = self.file.scan_record_bytes_at(offset)?;
+            let record = HintRecord::decode(&bytes)?;
+
+            index.add(&record.key, IndexEntry::new(self.index, record.pos));
+            offset += bytes.len() as u64;
+        }
+
+        Ok(index)
+    }
+
+    /// Generates a `HintFile` for the given log async
+    fn generate_hint_file_for_log(rotated_log: &LogFile) {
+        let log_path = rotated_log.path.clone();
+        let log_index = rotated_log.index;
+
+        let _ = thread::spawn(move || {
+            tracing::info!(
+                log = log_path.to_str(),
+                "Generating hint file for rotated log"
+            );
+
+            let log = match LogFile::init(log_path.clone(), true, log_index) {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::error!(
+                        log_path = log_path.to_str(),
+                        error = ?err,
+                        "Failed to open the log file for background hint file generation"
+                    );
+                    return;
+                }
+            };
+
+            let mut hint_file = match HintFile::create_for_log_file(&log) {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::error!(
+                        log = log.path.to_str(),
+                        error = ?err,
+                        "Failed to open hint file for log"
+                    );
+                    return;
+                }
+            };
+
+            let mut index = IndexManager::new();
+            if let Err(err) = log.populate_index(&mut index, true) {
+                tracing::error!(
+                    log = log.path.to_str(),
+                    error = ?err,
+                    "Failed to populate the index from a rotated log file"
+                );
+                return;
+            }
+
+            for (key, entry) in &index {
+                let record = match HintRecord::new(key, entry.pos) {
+                    Ok(record) => record,
+                    Err(err) => {
+                        tracing::error!(
+                            key,
+                            error = ?err,
+                            "Failed to construct hint record while generating hint file"
+                        );
+                        return;
+                    }
+                };
+
+                if let Err(err) = hint_file.file.append_buf(&record.encode()) {
+                    tracing::error!(
+                        log = log.path.to_str(),
+                        error = ?err,
+                        "Failed to write hint record to hint file"
+                    );
+                    return;
+                }
+            }
+
+            tracing::info!(
+                log = log.path.to_str(),
+                "Generated hint file for rotated log"
+            );
+        });
+    }
+}
+
+#[derive(Debug)]
+struct File {
+    file: fs::File,
+    size_in_bytes: u64,
+}
+
+impl File {
+    fn open(path: &PathBuf, read_only: bool) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(!read_only)
+            .read(true)
+            .append(!read_only)
+            .open(path)?;
+        let size_in_bytes = file.metadata()?.len();
+
+        Ok(Self {
+            file,
+            size_in_bytes,
+        })
+    }
+
+    fn create(path: &PathBuf) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+
+        Ok(Self {
+            file,
+            size_in_bytes: 0,
+        })
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.file.read_exact_at(buf, offset)
+    }
+
+    /// Sets the cursor to the end and writes, returns the starting position of the written buffer
+    fn append_buf(&mut self, buf: &[u8]) -> io::Result<u64> {
+        let pos = self.file.seek(io::SeekFrom::End(0))?;
+        self.write_all(buf)?;
+        self.size_in_bytes += buf.len() as u64;
+        Ok(pos)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.file.write_all(buf)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    fn scan_record_bytes_at(&self, pos: u64) -> Result<Vec<u8>, RecordScanError> {
+        // Each record in the engine starts with 4 bytes that determine it's length
+        let mut len_buf = [0u8; 4];
+        self.file.read_exact_at(&mut len_buf, pos)?;
+
+        let len = u32::from_le_bytes(len_buf);
+        if pos > self.size_in_bytes || self.size_in_bytes - pos < len as u64 {
+            return Err(RecordScanError::UnexpectedEOF);
+        }
+
+        let mut buffer = vec![0u8; len as usize];
+        self.file.read_exact_at(&mut buffer, pos)?;
+
+        Ok(buffer)
     }
 }
 
@@ -396,8 +608,6 @@ pub enum LogManagerInitError {
 pub enum LogFileInitError {
     #[error("io error: {0:?}")]
     Io(#[from] io::Error),
-    #[error("lock error: {0:?}")]
-    Lock(#[from] fs::TryLockError),
     #[error("invalid magic")]
     InvalidMagic,
     #[error("invalid version '{0}'")]
@@ -424,6 +634,22 @@ pub enum RecordScanError {
 pub struct RecordDecodeFailure {
     pub position: u64,
     pub error: RecordDecodeError,
+}
+
+#[derive(thiserror::Error, Debug)]
+enum HintFileNameDeductionFromLogError {
+    #[error("log file has no parent folder")]
+    LogHasNoParentFolder,
+    #[error("failed to get log file stem")]
+    FailedToGetLogFileStem,
+}
+
+#[derive(thiserror::Error, Debug)]
+enum HintFileOpenError {
+    #[error("io error: {0:?}")]
+    Io(#[from] io::Error),
+    #[error("failed to deduct path from log file: {0:?}")]
+    PathDeductionFromLog(#[from] HintFileNameDeductionFromLogError),
 }
 
 #[cfg(test)]

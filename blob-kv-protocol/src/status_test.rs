@@ -1,6 +1,8 @@
+use super::*;
+
 #[cfg(test)]
 mod test {
-    use super::super::*;
+    use super::*;
 
     const ALL_STATUSES: [(Status, u8); 9] = [
         (Status::Ok, 0x00),
