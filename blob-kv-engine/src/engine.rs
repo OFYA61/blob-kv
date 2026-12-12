@@ -1,14 +1,33 @@
+use std::path::PathBuf;
+
 use bon::Builder;
 
 use crate::{
-    index::IndexManager,
-    log::{LogConfig, LogFileInitError, LogManager, LogManagerInitError, RecordScanError},
-    record::{Record, RecordCreateError, RecordOp},
+    hint,
+    index::{IndexEntry, IndexManager},
+    log::{
+        DEFAULT_MAX_LOG_FILE_SIZE, LogConfig, LogFileInitError, LogManager, LogManagerInitError,
+        RecordScanError,
+    },
+    record::{LogRecord, RecordCreateError, RecordOp},
 };
 
 #[derive(Debug, Builder)]
 pub struct EngineConfig {
-    log_config: LogConfig,
+    data_dir: PathBuf,
+
+    /// Maximum size of a log file in bytes.
+    #[builder(default = DEFAULT_MAX_LOG_FILE_SIZE)]
+    max_log_file_size: u64,
+}
+
+impl EngineConfig {
+    fn log_config(&self) -> LogConfig {
+        LogConfig::builder()
+            .log_dir(self.data_dir.join("logs"))
+            .max_log_file_size(self.max_log_file_size)
+            .build()
+    }
 }
 
 pub struct Engine {
@@ -20,9 +39,7 @@ impl Engine {
     pub fn init(config: EngineConfig) -> Result<Self, EngineInitError> {
         tracing::debug!("Engine initiating {:?}", config);
 
-        let EngineConfig { log_config } = config;
-
-        let log_manager = LogManager::init(log_config)?;
+        let log_manager = LogManager::init(config.log_config())?;
         let index = log_manager.generate_index()?;
 
         tracing::debug!("Engine initiated");
@@ -43,9 +60,9 @@ impl Engine {
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), EngineSetError> {
         tracing::debug!(key, "Setting value for key: {}", value);
 
-        let record = Record::new(key, value, RecordOp::Set)?;
-        match self.log_manager.append(&record) {
-            Ok(entry) => self.index.add(key, entry),
+        let record = LogRecord::new(key, value, RecordOp::Set)?;
+        match self.append_log(record) {
+            Ok(index_entry) => self.index.add(key, index_entry),
             Err(err) => {
                 tracing::error!(
                     key,
@@ -64,27 +81,34 @@ impl Engine {
     pub fn del(&mut self, key: &str) -> Result<bool, EngineDelError> {
         tracing::debug!(key, "Deleting value for key");
 
-        let index_record = self.index.del(key);
-        if index_record.is_none() {
+        if !self.index.contains_key(key) {
             tracing::debug!(key, "Key not present");
             return Ok(false);
         }
 
-        let del_record = Record::new(key, "", RecordOp::Del)?;
-        if let Err(e) = self.log_manager.append(&del_record) {
+        let del_record = LogRecord::new(key, "", RecordOp::Del)?;
+        if let Err(e) = self.append_log(del_record) {
             tracing::error!(
                 key,
                 "Failed to append delete record to log, adding key back to index with error '{:?}'",
                 e
             );
-            if let Some(index_record) = index_record {
-                self.index.add(key, index_record);
-            }
             return Err(e.into());
         }
+        self.index.del(key);
 
         tracing::debug!(key, "Deleted value for key");
         Ok(true)
+    }
+
+    fn append_log(&mut self, record: LogRecord) -> Result<IndexEntry, LogFileInitError> {
+        let result = self.log_manager.append(&record)?;
+
+        if let Some(rotated_log) = result.rotated_log {
+            hint::generate_hint_file(rotated_log);
+        }
+
+        Ok(result.index_entry)
     }
 }
 

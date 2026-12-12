@@ -2,14 +2,14 @@ use std::{
     fs,
     io::{self, Seek, Write},
     os::unix::fs::FileExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use bon::Builder;
 
 use crate::{
     index::{IndexEntry, IndexManager},
-    record::{Record, RecordDecodeError, RecordOp},
+    record::{LogRecord, RecordDecodeError, RecordOp},
 };
 
 const HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
@@ -38,13 +38,22 @@ const DEFAULT_HEADER: [u8; HEADER_LENGTH] = {
     header
 };
 
-#[derive(Debug, Builder)]
+#[derive(Debug, Clone, Builder)]
 pub struct LogConfig {
-    data_dir: String,
-
-    /// Maximum size of a log file in bytes.
-    #[builder(default = DEFAULT_MAX_LOG_FILE_SIZE)]
+    log_dir: PathBuf,
     max_log_file_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatedLog {
+    pub index: usize,
+    pub path: PathBuf,
+}
+
+pub struct AppendResult {
+    pub index_entry: IndexEntry,
+    /// Populated when the active log was rotated during the append.
+    pub rotated_log: Option<RotatedLog>,
 }
 
 pub struct LogManager {
@@ -56,23 +65,15 @@ pub struct LogManager {
 
 impl LogManager {
     pub fn init(config: LogConfig) -> Result<Self, LogManagerInitError> {
-        tracing::info!(dir = config.data_dir, "Initializing LogManager");
+        tracing::info!(log_dir = config.log_dir.to_str(), "Initializing LogManager");
 
         tracing::info!(
-            dir = config.data_dir,
-            "Creating data dir if it's not present"
+            log_dir = config.log_dir.to_str(),
+            "Creating log dir if it's not present"
         );
-        let data_dir = &config.data_dir;
-        fs::create_dir_all(data_dir)?;
+        fs::create_dir_all(&config.log_dir)?;
 
-        tracing::info!(
-            dir = config.data_dir,
-            "Creating data log dir if it's not present"
-        );
-        let log_dir = Path::new(&data_dir).join("logs");
-        fs::create_dir_all(&log_dir)?;
-
-        let mut log_file_names: Vec<String> = fs::read_dir(&log_dir)?
+        let mut log_file_names: Vec<String> = fs::read_dir(&config.log_dir)?
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name();
@@ -92,7 +93,7 @@ impl LogManager {
             .collect();
         log_file_names.sort();
         tracing::info!(
-            dir = config.data_dir,
+            log_dir = config.log_dir.to_str(),
             "Found log files {:?}",
             log_file_names
         );
@@ -106,15 +107,21 @@ impl LogManager {
         let mut inactive_logs = Vec::with_capacity(log_file_names.len());
         for (index, file_name) in log_file_names.iter().enumerate() {
             tracing::info!(name = file_name, "Opening inactive log file");
-            inactive_logs.push(LogFile::init(log_dir.join(file_name), true, index)?);
+            inactive_logs.push(LogFile::init(config.log_dir.join(file_name), true, index)?);
         }
 
         tracing::info!(name = active_log_file_name, "Opening active log file");
         let active_log_index = log_file_names.len();
-        let active_log =
-            LogFile::init(log_dir.join(&active_log_file_name), false, active_log_index)?;
+        let active_log = LogFile::init(
+            config.log_dir.join(&active_log_file_name),
+            false,
+            active_log_index,
+        )?;
 
-        tracing::info!(dir = config.data_dir, "LogManager initialization complete");
+        tracing::info!(
+            log_dir = config.log_dir.to_str(),
+            "LogManager initialization complete"
+        );
         Ok(Self {
             active_log,
             inactive_logs,
@@ -124,7 +131,10 @@ impl LogManager {
     }
 
     pub fn generate_index(&self) -> Result<IndexManager, RecordScanError> {
-        tracing::info!(dir = self.config.data_dir, "Initiating full log scan");
+        tracing::info!(
+            log_dir = self.config.log_dir.to_str(),
+            "Initiating full log scan"
+        );
 
         let mut index_manager = IndexManager::new();
 
@@ -143,11 +153,14 @@ impl LogManager {
         );
         self.active_log.populate_index(&mut index_manager)?;
 
-        tracing::info!(dir = self.config.data_dir, "Full log scan complete");
+        tracing::info!(
+            log_dir = self.config.log_dir.to_str(),
+            "Full log scan complete"
+        );
         Ok(index_manager)
     }
 
-    pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<Record, RecordScanError> {
+    pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<LogRecord, RecordScanError> {
         tracing::debug!(log_index = log_index, pos = pos, "Scanning record");
         if log_index == self.inactive_logs.len() {
             tracing::debug!(
@@ -179,12 +192,14 @@ impl LogManager {
         }
     }
 
-    pub fn append(&mut self, record: &Record) -> Result<IndexEntry, LogFileInitError> {
+    pub fn append(&mut self, record: &LogRecord) -> Result<AppendResult, LogFileInitError> {
         tracing::debug!(
             key = record.key.as_str(),
             op = record.op.to_string(),
             "Record append initiated"
         );
+
+        let rotated_log;
 
         if self.config.max_log_file_size < record.encoded_size() + self.active_log.size_in_bytes {
             tracing::info!(
@@ -206,8 +221,16 @@ impl LogManager {
             self.active_log.file.unlock()?;
             self.active_log = new_active_log;
             let new_inactive_log = LogFile::init(old_active_log_path, true, self.active_log_index)?;
+
+            rotated_log = Some(RotatedLog {
+                index: new_inactive_log.index,
+                path: new_inactive_log.path.clone(),
+            });
+
             self.inactive_logs.push(new_inactive_log);
             self.active_log_index += 1;
+        } else {
+            rotated_log = None;
         }
 
         let pos = self.active_log.append(record)?;
@@ -217,12 +240,15 @@ impl LogManager {
             "Record appended"
         );
 
-        Ok(IndexEntry::new(self.active_log_index, pos))
+        Ok(AppendResult {
+            index_entry: IndexEntry::new(self.active_log_index, pos),
+            rotated_log,
+        })
     }
 }
 
 #[derive(Debug)]
-struct LogFile {
+pub struct LogFile {
     file: fs::File,
     path: PathBuf,
     index: usize,
@@ -231,7 +257,7 @@ struct LogFile {
 }
 
 impl LogFile {
-    fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
+    pub fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
         let exists = path.exists();
 
         let mut file = fs::OpenOptions::new()
@@ -274,7 +300,7 @@ impl LogFile {
         })
     }
 
-    fn append(&mut self, record: &Record) -> io::Result<u64> {
+    fn append(&mut self, record: &LogRecord) -> io::Result<u64> {
         assert!(!self.read_only);
 
         let encoding = record.encode();
@@ -286,14 +312,14 @@ impl LogFile {
         Ok(position)
     }
 
-    fn populate_index(&self, index: &mut IndexManager) -> Result<(), RecordScanError> {
+    pub fn populate_index(&self, index: &mut IndexManager) -> Result<(), RecordScanError> {
         let file_size = self.file.metadata()?.len();
         let mut offset = HEADER_LENGTH as u64;
         let mut decode_failures = Vec::new();
 
         while offset < file_size {
             let bytes = self.scan_record_bytes(offset)?;
-            let record = match Record::decode(&bytes) {
+            let record = match LogRecord::decode(&bytes) {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::error!(
@@ -328,8 +354,8 @@ impl LogFile {
         Ok(())
     }
 
-    fn scan_record(&self, position: u64) -> Result<Record, RecordScanError> {
-        let record = Record::decode(&self.scan_record_bytes(position)?)?;
+    fn scan_record(&self, position: u64) -> Result<LogRecord, RecordScanError> {
+        let record = LogRecord::decode(&self.scan_record_bytes(position)?)?;
         Ok(record)
     }
 

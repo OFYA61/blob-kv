@@ -95,7 +95,7 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let record = Record::new("hello", "world", RecordOp::Set).unwrap();
+        let record = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
 
         let pos1 = log.append(&record).expect("Failed to append record");
         assert_eq!(pos1, HEADER_LENGTH as u64);
@@ -108,9 +108,9 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
-        let record2 = Record::new("hello2", "world2", RecordOp::Set).unwrap();
-        let record3 = Record::new("hello3", "", RecordOp::Set).unwrap();
+        let record1 = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let record2 = LogRecord::new("hello2", "world2", RecordOp::Set).unwrap();
+        let record3 = LogRecord::new("hello3", "", RecordOp::Set).unwrap();
 
         let pos1 = log.append(&record1).expect("Failed to append record1");
         let pos2 = log.append(&record2).expect("Failed to append record2");
@@ -136,9 +136,9 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
-        let record2 = Record::new("hello2", "", RecordOp::Set).unwrap();
-        let record3 = Record::new("hello3", "world3", RecordOp::Set).unwrap();
+        let record1 = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let record2 = LogRecord::new("hello2", "", RecordOp::Set).unwrap();
+        let record3 = LogRecord::new("hello3", "world3", RecordOp::Set).unwrap();
 
         let pos1 = log.append(&record1).expect("Failed to append record1");
         let pos2 = log.append(&record2).expect("Failed to append record2");
@@ -162,8 +162,8 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let first = Record::new("hello", "world", RecordOp::Set).unwrap();
-        let second = Record::new("hello", "mars", RecordOp::Set).unwrap();
+        let first = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let second = LogRecord::new("hello", "mars", RecordOp::Set).unwrap();
 
         log.append(&first).expect("Failed to append first record");
         let second_pos = log.append(&second).expect("Failed to append second record");
@@ -182,8 +182,8 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let set = Record::new("hello", "world", RecordOp::Set).unwrap();
-        let del = Record::new("hello", "", RecordOp::Del).unwrap();
+        let set = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let del = LogRecord::new("hello", "", RecordOp::Del).unwrap();
 
         log.append(&set).expect("Failed to append set record");
         log.append(&del).expect("Failed to append delete record");
@@ -200,7 +200,7 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let record = Record::new("hello", "world", RecordOp::Set).unwrap();
+        let record = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
         let pos = log.append(&record).expect("Failed to append record");
 
         let result = log.scan_record(pos + 1);
@@ -212,9 +212,9 @@ mod test_log_file {
         let dir = get_dir();
         let mut log = create_log(&dir, false);
 
-        let record1 = Record::new("hello", "world", RecordOp::Set).unwrap();
-        let record2 = Record::new("hello2", "", RecordOp::Set).unwrap();
-        let record3 = Record::new("hello3", "world3", RecordOp::Set).unwrap();
+        let record1 = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let record2 = LogRecord::new("hello2", "", RecordOp::Set).unwrap();
+        let record3 = LogRecord::new("hello3", "world3", RecordOp::Set).unwrap();
 
         let pos1 = log.append(&record1).expect("Failed to append record1");
         let pos2 = log.append(&record2).expect("Failed to append record2");
@@ -272,25 +272,20 @@ mod test_log_manager {
     fn create_manager(dir: &TempDir, max_log_file_size: u64) -> LogManager {
         LogManager::init(
             LogConfig::builder()
-                .data_dir(
-                    dir.path()
-                        .to_str()
-                        .expect("Failed to stringify temp dir path")
-                        .to_string(),
-                )
+                .log_dir(dir.path().join("logs"))
                 .max_log_file_size(max_log_file_size)
                 .build(),
         )
         .expect("Failed to create LogManager")
     }
 
-    fn create_records() -> Vec<Record> {
+    fn create_records() -> Vec<LogRecord> {
         vec![
-            Record::new("key1", "value1", RecordOp::Set).unwrap(),
-            Record::new("key2", "value2", RecordOp::Set).unwrap(),
-            Record::new("key3", "value3", RecordOp::Set).unwrap(),
-            Record::new("key4", "value4", RecordOp::Set).unwrap(),
-            Record::new("key5", "value5", RecordOp::Set).unwrap(),
+            LogRecord::new("key1", "value1", RecordOp::Set).unwrap(),
+            LogRecord::new("key2", "value2", RecordOp::Set).unwrap(),
+            LogRecord::new("key3", "value3", RecordOp::Set).unwrap(),
+            LogRecord::new("key4", "value4", RecordOp::Set).unwrap(),
+            LogRecord::new("key5", "value5", RecordOp::Set).unwrap(),
         ]
     }
 
@@ -304,7 +299,7 @@ mod test_log_manager {
 
     const MAX_LOG_FILE_SIZE: u64 = 100;
 
-    fn expected_locations(records: &[Record]) -> [(usize, u64); 5] {
+    fn expected_locations(records: &[LogRecord]) -> [(usize, u64); 5] {
         [
             (0, HEADER_LENGTH as u64),
             (0, HEADER_LENGTH as u64 + records[0].encoded_size()),
@@ -331,14 +326,28 @@ mod test_log_manager {
         let records = create_records();
         let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
-        for record in &records {
-            manager.append(record).expect("Failed to append record");
-        }
+        let results: Vec<_> = records
+            .iter()
+            .map(|record| manager.append(record).expect("Failed to append record"))
+            .collect();
 
         let log_dir = dir.path().join("logs");
         assert!(log_dir.join("000000.log").is_file());
         assert!(log_dir.join("000001.log").is_file());
         assert!(!log_dir.join("000002.log").exists());
+
+        assert!(
+            results[..3]
+                .iter()
+                .all(|result| result.rotated_log.is_none())
+        );
+        let rotated_log = results[3]
+            .rotated_log
+            .as_ref()
+            .expect("Expected a rotated log");
+        assert_eq!(rotated_log.index, 0);
+        assert_eq!(rotated_log.path, log_dir.join("000000.log"));
+        assert!(results[4].rotated_log.is_none());
 
         let index = manager.generate_index().expect("Failed to generate index");
 
@@ -354,20 +363,34 @@ mod test_log_manager {
         create_empty_log(&dir, "000005.log");
 
         let mut manager = create_manager(&dir, 40);
-        let first = Record::new("first", "one", RecordOp::Set).unwrap();
-        let second = Record::new("second", "two", RecordOp::Set).unwrap();
+        let first = LogRecord::new("first", "one", RecordOp::Set).unwrap();
+        let second = LogRecord::new("second", "two", RecordOp::Set).unwrap();
 
-        let first_entry = manager
+        let first_result = manager
             .append(&first)
             .expect("Failed to append first record");
-        let second_entry = manager
+        let second_result = manager
             .append(&second)
             .expect("Failed to append second record");
 
-        assert_eq!(first_entry.log_index, 1);
-        assert_eq!(second_entry.log_index, 2);
+        assert_eq!(first_result.index_entry.log_index, 1);
+        assert_eq!(second_result.index_entry.log_index, 2);
 
         let log_dir = dir.path().join("logs");
+
+        let first_rotated_log = first_result
+            .rotated_log
+            .as_ref()
+            .expect("Expected a rotated log after the first append");
+        assert_eq!(first_rotated_log.index, 0);
+        assert_eq!(first_rotated_log.path, log_dir.join("000005.log"));
+
+        let second_rotated_log = second_result
+            .rotated_log
+            .as_ref()
+            .expect("Expected a rotated log after the second append");
+        assert_eq!(second_rotated_log.index, 1);
+        assert_eq!(second_rotated_log.path, log_dir.join("000006.log"));
         assert!(log_dir.join("000005.log").is_file());
         assert!(log_dir.join("000006.log").is_file());
         assert!(log_dir.join("000007.log").is_file());
@@ -407,11 +430,12 @@ mod test_log_manager {
         drop(manager);
 
         let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
-        let record = Record::new("after-reopen", "appended", RecordOp::Set).unwrap();
+        let record = LogRecord::new("after-reopen", "appended", RecordOp::Set).unwrap();
 
         let entry = manager
             .append(&record)
-            .expect("Failed to append record after reopening");
+            .expect("Failed to append record after reopening")
+            .index_entry;
         let fetched = manager
             .scan_record(entry.log_index, entry.pos)
             .expect("Failed to scan record appended after reopening");
@@ -446,15 +470,16 @@ mod test_log_manager {
         let dir = get_dir();
         let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
-        let first = Record::new("key", "first", RecordOp::Set).unwrap();
-        let second = Record::new("key", "second", RecordOp::Set).unwrap();
+        let first = LogRecord::new("key", "first", RecordOp::Set).unwrap();
+        let second = LogRecord::new("key", "second", RecordOp::Set).unwrap();
 
         manager
             .append(&first)
             .expect("Failed to append first record");
         let latest = manager
             .append(&second)
-            .expect("Failed to append second record");
+            .expect("Failed to append second record")
+            .index_entry;
 
         let index = manager.generate_index().expect("Failed to generate index");
         assert_index_entry(&index, "key", latest.log_index, latest.pos);
@@ -465,8 +490,8 @@ mod test_log_manager {
         let dir = get_dir();
         let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
-        let set = Record::new("key", "value", RecordOp::Set).unwrap();
-        let del = Record::new("key", "", RecordOp::Del).unwrap();
+        let set = LogRecord::new("key", "value", RecordOp::Set).unwrap();
+        let del = LogRecord::new("key", "", RecordOp::Del).unwrap();
 
         manager.append(&set).expect("Failed to append set record");
         manager

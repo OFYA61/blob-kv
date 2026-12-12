@@ -33,4 +33,8 @@ impl IndexManager {
     pub fn del(&mut self, key: &str) -> Option<IndexEntry> {
         self.index.remove(key)
     }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.index.contains_key(key)
+    }
 }

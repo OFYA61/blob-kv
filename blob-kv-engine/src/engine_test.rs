@@ -24,15 +24,7 @@ mod test {
 
     fn create_engine_config(dir: &TempDir) -> EngineConfig {
         EngineConfig::builder()
-            .log_config(
-                LogConfig::builder()
-                    .data_dir(String::from(
-                        dir.path()
-                            .to_str()
-                            .expect("Failed to stringify temp dir path"),
-                    ))
-                    .build(),
-            )
+            .data_dir(dir.path().to_path_buf())
             .build()
     }
 
@@ -135,7 +127,7 @@ mod test {
 
         engine.set("hello", "world").expect("Failed to set key");
         let pos = engine.index.get("hello").expect("Failed to find key").pos;
-        let record_len = Record::new("hello", "world", RecordOp::Set)
+        let record_len = LogRecord::new("hello", "world", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
             .len() as u64;
@@ -267,7 +259,7 @@ mod test {
         engine.set("second", "two").expect("Failed to set key");
 
         let first_pos = engine.index.get("first").expect("Failed to find key").pos;
-        let first_len = Record::new("first", "one", RecordOp::Set)
+        let first_len = LogRecord::new("first", "one", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
             .len() as u64;
