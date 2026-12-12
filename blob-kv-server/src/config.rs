@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use blob_kv_engine::DEFAULT_MAX_LOG_FILE_SIZE;
+use blob_kv_engine::LOG_FILE_DEFAULT_MAX_SIZE;
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -27,7 +27,7 @@ pub struct ServerConfig {
     #[arg(
         long,
         env = "BLOB_KV_SERVER_MAX_LOG_FILE_SIZE",
-        default_value_t = DEFAULT_MAX_LOG_FILE_SIZE
+        default_value_t = LOG_FILE_DEFAULT_MAX_SIZE
     )]
     pub max_log_file_size: u64,
 }

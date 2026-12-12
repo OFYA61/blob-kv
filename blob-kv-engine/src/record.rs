@@ -23,13 +23,13 @@ const RECORD_MAX_LENGTH: u32 = u32::MAX;
 ///
 /// The numbers are stored in little-endian format
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct LogRecord {
     pub key: String,
     pub value: String,
     pub op: RecordOp,
 }
 
-impl Record {
+impl LogRecord {
     pub fn new(key: &str, value: &str, op: RecordOp) -> Result<Self, RecordCreateError> {
         tracing::debug!(operation=?op, key, "Record create initiated");
 
@@ -162,7 +162,140 @@ impl Record {
 
             tracing::debug!(operation=?op, key, "Record decode finished");
 
-            Ok(Record::new(&key, &value, op).unwrap_unchecked())
+            Ok(LogRecord::new(&key, &value, op).unwrap_unchecked())
+        }
+    }
+}
+
+const HINT_RECORD_HEADER_LENGTH: u32 = 16; // record length, file offset, and key length bytes
+const HINT_RECORD_CHECKSUM_LENGTH: u32 = 4;
+const HINT_RECORD_MIN_LENGTH: u32 = HINT_RECORD_HEADER_LENGTH + HINT_RECORD_CHECKSUM_LENGTH;
+const HINT_RECORD_MAX_LENGTH: u32 = u32::MAX;
+
+/// Byte encode format:
+/// * record length (4 bytes)
+/// * file offset (8 bytes)
+/// * key length (4 bytes)
+/// * key bytes (variable)
+/// * checksum (4 bytes)
+///
+/// The numbers are stored in little-endian format
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // TODO: Remove once hint file generation consumes this record
+pub struct HintRecord {
+    pub key: String,
+    pub pos: u64,
+}
+
+#[allow(dead_code)] // TODO: Remove once hint file generation consumes this record
+impl HintRecord {
+    pub fn new(key: &str, pos: u64) -> Result<Self, RecordCreateError> {
+        tracing::debug!(key, pos, "Hint record create initiated");
+
+        if key.is_empty() {
+            return Err(RecordCreateError::InvalidKey(key.to_string()));
+        }
+
+        let len = HINT_RECORD_HEADER_LENGTH + key.len() as u32 + HINT_RECORD_CHECKSUM_LENGTH;
+        if len == HINT_RECORD_MAX_LENGTH {
+            return Err(RecordCreateError::SizeLimitExceeded {
+                len,
+                max_len: HINT_RECORD_MAX_LENGTH,
+            });
+        }
+
+        tracing::debug!(key, pos, "Hint record create finished");
+        Ok(Self {
+            key: key.to_owned(),
+            pos,
+        })
+    }
+
+    pub fn encoded_size(&self) -> u64 {
+        HINT_RECORD_HEADER_LENGTH as u64
+            + self.key.len() as u64
+            + HINT_RECORD_CHECKSUM_LENGTH as u64
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let key_bytes = self.key.as_bytes();
+        let key_len = key_bytes.len() as u32;
+
+        let encoding_len = self.encoded_size() as u32;
+        let mut encoding = Vec::with_capacity(encoding_len as usize);
+
+        encoding.extend_from_slice(&encoding_len.to_le_bytes());
+        encoding.extend_from_slice(&self.pos.to_le_bytes());
+        encoding.extend_from_slice(&key_len.to_le_bytes());
+        encoding.extend_from_slice(key_bytes);
+
+        let checksum = CRC.checksum(&encoding);
+        encoding.extend_from_slice(&checksum.to_le_bytes());
+
+        encoding
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordDecodeError> {
+        let record_len = bytes.len() as u32;
+        if record_len < HINT_RECORD_MIN_LENGTH {
+            return Err(RecordDecodeError::RecordSizeTooLow(record_len));
+        }
+
+        if record_len == HINT_RECORD_MAX_LENGTH {
+            return Err(RecordDecodeError::RecordSizeTooHigh(record_len));
+        }
+
+        // SAFETY: the minimum record length check above guarantees that the
+        // fixed-size header fields can be read. The declared record length is
+        // validated against the actual byte length before the remaining fields
+        // are accessed, and the key length is validated against the space left
+        // in the record before the key and checksum are sliced. The key is
+        // guaranteed to be non-empty and the encoded size to be within limits,
+        // so reconstructing the record at the end cannot fail.
+        unsafe {
+            let mut offset = 0;
+
+            let len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_unchecked());
+            offset += 4;
+            let actual_len = bytes.len() as u32;
+            if actual_len != len {
+                return Err(RecordDecodeError::LengthMismatch {
+                    len,
+                    expected: actual_len,
+                });
+            }
+
+            let pos = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap_unchecked());
+            offset += 8;
+            let key_len =
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_unchecked());
+            offset += 4;
+
+            if key_len == 0 {
+                return Err(RecordDecodeError::InvalidKey);
+            }
+
+            let expected_key_len = len - HINT_RECORD_HEADER_LENGTH - HINT_RECORD_CHECKSUM_LENGTH;
+            if key_len != expected_key_len {
+                return Err(RecordDecodeError::LengthMismatch {
+                    len: key_len,
+                    expected: expected_key_len,
+                });
+            }
+
+            let key = String::from_utf8(bytes[offset..offset + key_len as usize].to_vec())
+                .map_err(RecordDecodeError::InvalidKeyBytes)?;
+            offset += key_len as usize;
+
+            let checksum =
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_unchecked());
+            let checksum_expected = CRC.checksum(&bytes[0..offset]);
+            if checksum != checksum_expected {
+                return Err(RecordDecodeError::ChecksumMismatch);
+            }
+
+            tracing::debug!(key, pos, "Hint record decode finished");
+            Ok(HintRecord::new(&key, pos).unwrap_unchecked())
         }
     }
 }
@@ -214,7 +347,7 @@ pub enum RecordDecodeError {
         value_len: u32,
         expected: u32,
     },
-    #[error("record size below allowed minimum of {RECORD_MIN_LENGTH}, got '{0}'")]
+    #[error("record size is below the allowed minimum, got '{0}'")]
     RecordSizeTooLow(u32),
     #[error("record size above allowed maximum of {RECORD_MAX_LENGTH}, got '{0}'")]
     RecordSizeTooHigh(u32),

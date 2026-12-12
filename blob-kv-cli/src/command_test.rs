@@ -1,6 +1,8 @@
+use super::*;
+
 #[cfg(test)]
 mod test {
-    use super::super::*;
+    use super::*;
 
     fn parse(input: &str) -> Result<Command, Vec<Rich<'_, char>>> {
         parser().parse(input).into_result()

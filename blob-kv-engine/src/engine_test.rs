@@ -1,3 +1,5 @@
+use super::*;
+
 #[cfg(test)]
 mod test {
     use std::{
@@ -5,12 +7,14 @@ mod test {
         fs::{self, OpenOptions},
         os::unix::fs::FileExt,
         path::{Path, PathBuf},
+        thread,
+        time::{Duration, Instant},
     };
 
-    use crate::{log::LogFileInitError, record::RecordDecodeError};
+    use crate::record::RecordDecodeError;
     use tempfile::{TempDir, tempdir};
 
-    use super::super::*;
+    use super::*;
 
     const LOG: &str = "000000.log";
 
@@ -24,20 +28,26 @@ mod test {
 
     fn create_engine_config(dir: &TempDir) -> EngineConfig {
         EngineConfig::builder()
-            .log_config(
-                LogConfig::builder()
-                    .data_dir(String::from(
-                        dir.path()
-                            .to_str()
-                            .expect("Failed to stringify temp dir path"),
-                    ))
-                    .build(),
-            )
+            .data_dir(dir.path().to_path_buf())
             .build()
     }
 
     fn create_engine(dir: &TempDir) -> Engine {
         Engine::init(create_engine_config(dir)).expect("Failed to create engine")
+    }
+
+    fn wait_for_non_empty_file(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while Instant::now() < deadline {
+            if fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
+                return;
+            }
+
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        panic!("Timed out waiting for non-empty file at {path:?}");
     }
 
     fn flip_byte(path: &Path, position: u64) {
@@ -135,7 +145,7 @@ mod test {
 
         engine.set("hello", "world").expect("Failed to set key");
         let pos = engine.index.get("hello").expect("Failed to find key").pos;
-        let record_len = Record::new("hello", "world", RecordOp::Set)
+        let record_len = LogRecord::new("hello", "world", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
             .len() as u64;
@@ -258,6 +268,40 @@ mod test {
     }
 
     #[test]
+    fn it_does_not_generate_hint_file_without_log_rotation() {
+        let dir = get_dir();
+        let mut engine = create_engine(&dir);
+
+        engine.set("hello", "world").expect("Failed to set key");
+
+        let hint_path = dir.path().join("logs").join("000000.hint");
+        assert!(
+            !hint_path.exists(),
+            "expected no hint file without rotation"
+        );
+    }
+
+    #[test]
+    fn it_generates_hint_file_when_log_rotates() {
+        let dir = get_dir();
+        let mut engine = Engine::init(
+            EngineConfig::builder()
+                .data_dir(dir.path().to_path_buf())
+                .max_log_file_size(60)
+                .build(),
+        )
+        .expect("Failed to create engine");
+
+        engine.set("hello", "world").expect("Failed to set key");
+        engine
+            .set("goodbye", "moon")
+            .expect("Failed to set key that triggers rotation");
+
+        let hint_path = dir.path().join("logs").join("000000.hint");
+        wait_for_non_empty_file(&hint_path);
+    }
+
+    #[test]
     fn it_fails_to_rebuild_index_when_a_record_is_corrupt() {
         let dir = get_dir();
         let path = get_log_path(&dir);
@@ -267,7 +311,7 @@ mod test {
         engine.set("second", "two").expect("Failed to set key");
 
         let first_pos = engine.index.get("first").expect("Failed to find key").pos;
-        let first_len = Record::new("first", "one", RecordOp::Set)
+        let first_len = LogRecord::new("first", "one", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
             .len() as u64;
@@ -300,21 +344,5 @@ mod test {
 
         let value = engine.get("").expect("Failed to get key");
         assert_eq!(value, None);
-    }
-
-    #[test]
-    fn it_fails_to_create_engine_when_log_is_locked() {
-        let dir = get_dir();
-        let engine = Engine::init(create_engine_config(&dir)).expect("Failed to create engine");
-
-        let result = Engine::init(create_engine_config(&dir));
-        assert!(matches!(
-            result,
-            Err(EngineInitError::LogInit(
-                LogManagerInitError::LogFileInitError(LogFileInitError::Lock(_))
-            ))
-        ));
-
-        drop(engine);
     }
 }

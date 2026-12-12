@@ -1,8 +1,10 @@
+use super::*;
+
 #[cfg(test)]
 mod test {
     use std::assert_matches;
 
-    use super::super::*;
+    use super::*;
 
     /// Encoding for
     /// ```
