@@ -272,12 +272,7 @@ mod test_log_manager {
     fn create_manager(dir: &TempDir, max_log_file_size: u64) -> LogManager {
         LogManager::init(
             LogConfig::builder()
-                .data_dir(
-                    dir.path()
-                        .to_str()
-                        .expect("Failed to stringify temp dir path")
-                        .to_string(),
-                )
+                .log_dir(dir.path().join("logs"))
                 .max_log_file_size(max_log_file_size)
                 .build(),
         )

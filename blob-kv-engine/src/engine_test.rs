@@ -24,15 +24,7 @@ mod test {
 
     fn create_engine_config(dir: &TempDir) -> EngineConfig {
         EngineConfig::builder()
-            .log_config(
-                LogConfig::builder()
-                    .data_dir(String::from(
-                        dir.path()
-                            .to_str()
-                            .expect("Failed to stringify temp dir path"),
-                    ))
-                    .build(),
-            )
+            .data_dir(dir.path().to_path_buf())
             .build()
     }
 

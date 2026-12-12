@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{self, Seek, Write},
     os::unix::fs::FileExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use bon::Builder;
@@ -38,12 +38,9 @@ const DEFAULT_HEADER: [u8; HEADER_LENGTH] = {
     header
 };
 
-#[derive(Debug, Builder)]
+#[derive(Debug, Clone, Builder)]
 pub struct LogConfig {
-    data_dir: String,
-
-    /// Maximum size of a log file in bytes.
-    #[builder(default = DEFAULT_MAX_LOG_FILE_SIZE)]
+    log_dir: PathBuf,
     max_log_file_size: u64,
 }
 
@@ -68,23 +65,15 @@ pub struct LogManager {
 
 impl LogManager {
     pub fn init(config: LogConfig) -> Result<Self, LogManagerInitError> {
-        tracing::info!(dir = config.data_dir, "Initializing LogManager");
+        tracing::info!(log_dir = config.log_dir.to_str(), "Initializing LogManager");
 
         tracing::info!(
-            dir = config.data_dir,
-            "Creating data dir if it's not present"
+            log_dir = config.log_dir.to_str(),
+            "Creating log dir if it's not present"
         );
-        let data_dir = &config.data_dir;
-        fs::create_dir_all(data_dir)?;
+        fs::create_dir_all(&config.log_dir)?;
 
-        tracing::info!(
-            dir = config.data_dir,
-            "Creating data log dir if it's not present"
-        );
-        let log_dir = Path::new(&data_dir).join("logs");
-        fs::create_dir_all(&log_dir)?;
-
-        let mut log_file_names: Vec<String> = fs::read_dir(&log_dir)?
+        let mut log_file_names: Vec<String> = fs::read_dir(&config.log_dir)?
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name();
@@ -104,7 +93,7 @@ impl LogManager {
             .collect();
         log_file_names.sort();
         tracing::info!(
-            dir = config.data_dir,
+            log_dir = config.log_dir.to_str(),
             "Found log files {:?}",
             log_file_names
         );
@@ -118,15 +107,21 @@ impl LogManager {
         let mut inactive_logs = Vec::with_capacity(log_file_names.len());
         for (index, file_name) in log_file_names.iter().enumerate() {
             tracing::info!(name = file_name, "Opening inactive log file");
-            inactive_logs.push(LogFile::init(log_dir.join(file_name), true, index)?);
+            inactive_logs.push(LogFile::init(config.log_dir.join(file_name), true, index)?);
         }
 
         tracing::info!(name = active_log_file_name, "Opening active log file");
         let active_log_index = log_file_names.len();
-        let active_log =
-            LogFile::init(log_dir.join(&active_log_file_name), false, active_log_index)?;
+        let active_log = LogFile::init(
+            config.log_dir.join(&active_log_file_name),
+            false,
+            active_log_index,
+        )?;
 
-        tracing::info!(dir = config.data_dir, "LogManager initialization complete");
+        tracing::info!(
+            log_dir = config.log_dir.to_str(),
+            "LogManager initialization complete"
+        );
         Ok(Self {
             active_log,
             inactive_logs,
@@ -136,7 +131,10 @@ impl LogManager {
     }
 
     pub fn generate_index(&self) -> Result<IndexManager, RecordScanError> {
-        tracing::info!(dir = self.config.data_dir, "Initiating full log scan");
+        tracing::info!(
+            log_dir = self.config.log_dir.to_str(),
+            "Initiating full log scan"
+        );
 
         let mut index_manager = IndexManager::new();
 
@@ -155,7 +153,10 @@ impl LogManager {
         );
         self.active_log.populate_index(&mut index_manager)?;
 
-        tracing::info!(dir = self.config.data_dir, "Full log scan complete");
+        tracing::info!(
+            log_dir = self.config.log_dir.to_str(),
+            "Full log scan complete"
+        );
         Ok(index_manager)
     }
 

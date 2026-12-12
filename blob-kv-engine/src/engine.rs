@@ -1,15 +1,33 @@
+use std::path::PathBuf;
+
 use bon::Builder;
 
 use crate::{
     hint,
     index::{IndexEntry, IndexManager},
-    log::{LogConfig, LogFileInitError, LogManager, LogManagerInitError, RecordScanError},
+    log::{
+        DEFAULT_MAX_LOG_FILE_SIZE, LogConfig, LogFileInitError, LogManager, LogManagerInitError,
+        RecordScanError,
+    },
     record::{LogRecord, RecordCreateError, RecordOp},
 };
 
 #[derive(Debug, Builder)]
 pub struct EngineConfig {
-    log_config: LogConfig,
+    data_dir: PathBuf,
+
+    /// Maximum size of a log file in bytes.
+    #[builder(default = DEFAULT_MAX_LOG_FILE_SIZE)]
+    max_log_file_size: u64,
+}
+
+impl EngineConfig {
+    fn log_config(&self) -> LogConfig {
+        LogConfig::builder()
+            .log_dir(self.data_dir.join("logs"))
+            .max_log_file_size(self.max_log_file_size)
+            .build()
+    }
 }
 
 pub struct Engine {
@@ -21,9 +39,7 @@ impl Engine {
     pub fn init(config: EngineConfig) -> Result<Self, EngineInitError> {
         tracing::debug!("Engine initiating {:?}", config);
 
-        let EngineConfig { log_config } = config;
-
-        let log_manager = LogManager::init(log_config)?;
+        let log_manager = LogManager::init(config.log_config())?;
         let index = log_manager.generate_index()?;
 
         tracing::debug!("Engine initiated");
