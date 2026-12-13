@@ -533,6 +533,8 @@ impl HintFile {
 }
 
 fn remove_pending_hint_file(path: &Path) {
+    tracing::warn!(path = path.to_str(), "Removing pending hint file");
+
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
