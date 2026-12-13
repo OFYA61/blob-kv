@@ -243,6 +243,82 @@ mod test_log_file {
                     && failures[1].error == RecordDecodeError::ChecksumMismatch
         );
     }
+
+    #[test]
+    fn it_keeps_hint_file_pending_until_finalized() {
+        let dir = get_dir();
+        let mut log = create_log(&dir, false);
+
+        let first = LogRecord::new("alpha", "one", RecordOp::Set).unwrap();
+        let second = LogRecord::new("beta", "two", RecordOp::Set).unwrap();
+        let first_pos = log.append(&first).expect("Failed to append first record");
+        let second_pos = log.append(&second).expect("Failed to append second record");
+
+        let hint_path = log
+            .get_hint_file_path()
+            .expect("Failed to deduce hint file path");
+        let pending_path = log
+            .get_pending_hint_file_path()
+            .expect("Failed to deduce pending hint file path");
+
+        let mut hint_file =
+            HintFile::create_for_log_file(&log).expect("Failed to create pending hint file");
+
+        assert!(pending_path.is_file());
+        assert!(!hint_path.exists());
+
+        for (record, pos) in [(&first, first_pos), (&second, second_pos)] {
+            let hint_record =
+                HintRecord::new(&record.key, pos).expect("Failed to create hint record");
+            hint_file
+                .file
+                .append_buf(&hint_record.encode())
+                .expect("Failed to append hint record");
+        }
+
+        hint_file.finalize().expect("Failed to finalize hint file");
+
+        assert!(!pending_path.exists());
+        assert!(hint_path.is_file());
+
+        let index = HintFile::open(&hint_path, LOG_INDEX)
+            .expect("Failed to open finalized hint file")
+            .get_index()
+            .expect("Failed to read finalized hint file");
+
+        let first_entry = index.get(&first.key).expect("Failed to find first key");
+        assert_eq!(first_entry.log_index, LOG_INDEX);
+        assert_eq!(first_entry.pos, first_pos);
+
+        let second_entry = index.get(&second.key).expect("Failed to find second key");
+        assert_eq!(second_entry.log_index, LOG_INDEX);
+        assert_eq!(second_entry.pos, second_pos);
+    }
+}
+
+#[cfg(test)]
+mod test_file {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn it_renames_file() {
+        let dir = tempdir().expect("Failed to create temporary dir");
+        let path = dir.path().join("before");
+        let new_path = dir.path().join("after");
+
+        let mut file = File::create(&path).expect("Failed to create file");
+        file.append_buf(b"contents")
+            .expect("Failed to write to file");
+        file.rename(&new_path).expect("Failed to rename file");
+
+        assert!(!path.exists());
+        assert!(new_path.exists());
+        assert_eq!(
+            fs::read(&new_path).expect("Failed to read renamed file"),
+            b"contents"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +498,60 @@ mod test_log_manager {
         let index = manager
             .generate_index()
             .expect("Failed to generate index from hint file after reopening");
+
+        assert_index_entry(&index, &first.key, 0, LOG_FILE_HEADER_LENGTH as u64);
+        assert_index_entry(
+            &index,
+            &second.key,
+            0,
+            LOG_FILE_HEADER_LENGTH as u64 + first.encoded_size(),
+        );
+        assert_index_entry(&index, "gamma", 1, LOG_FILE_HEADER_LENGTH as u64);
+    }
+
+    #[test]
+    fn it_removes_stale_pending_hint_file_when_reopening() {
+        let dir = get_dir();
+        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+
+        let first = LogRecord::new("alpha", "one", RecordOp::Set).unwrap();
+        let second = LogRecord::new("beta", "two", RecordOp::Set).unwrap();
+        let third = LogRecord::new("gamma", "three", RecordOp::Set).unwrap();
+
+        manager
+            .append(&first)
+            .expect("Failed to append first record");
+        manager
+            .append(&second)
+            .expect("Failed to append second record");
+        manager
+            .append(&third)
+            .expect("Failed to append record that triggers rotation");
+
+        let hint_path = manager.inactive_logs[0]
+            .get_hint_file_path()
+            .expect("Failed to deduce hint file path");
+        let pending_path = manager.inactive_logs[0]
+            .get_pending_hint_file_path()
+            .expect("Failed to deduce pending hint file path");
+
+        wait_for_hint_index(&manager.inactive_logs[0], 2);
+        drop(manager);
+
+        // Simulate an interrupted hint file generation by leaving only a
+        // partially written pending hint file behind.
+        fs::remove_file(&hint_path).expect("Failed to remove finalized hint file");
+        fs::write(&pending_path, b"partial hint file").expect("Failed to write pending hint file");
+
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+        assert!(
+            !pending_path.exists(),
+            "expected stale pending hint file to be removed during initialization"
+        );
+
+        let index = manager
+            .generate_index()
+            .expect("Failed to generate index after reopening");
 
         assert_index_entry(&index, &first.key, 0, LOG_FILE_HEADER_LENGTH as u64);
         assert_index_entry(

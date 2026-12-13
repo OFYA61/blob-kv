@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{self, Seek, Write},
     os::unix::fs::FileExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
 };
 
@@ -10,7 +10,7 @@ use bon::Builder;
 
 use crate::{
     index::{IndexEntry, IndexManager},
-    record::{HintRecord, LogRecord, RecordDecodeError, RecordOp},
+    record::{HintRecord, LogRecord, RecordCreateError, RecordDecodeError, RecordOp},
 };
 
 const LOG_FILE_HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
@@ -19,6 +19,8 @@ const LOG_FILE_VERSION_BYTES_START: usize = LOG_FILE_MAGIC_BYTES.len();
 const LOG_FILE_VERSION_BYTES_LENGTH: usize = 2;
 const LOG_FILE_VERSION_EXPECTED: u16 = 1;
 pub const LOG_FILE_DEFAULT_MAX_SIZE: u64 = 256 * 1024 * 1024;
+const HINT_FILE_SUFFIX: &str = ".hint";
+const HINT_FILE_PENDING_SUFFIX: &str = ".hint.tmp";
 const LOG_FILE_DEFAULT_HEADER: [u8; LOG_FILE_HEADER_LENGTH] = {
     let mut header = [0u8; LOG_FILE_HEADER_LENGTH];
 
@@ -72,7 +74,12 @@ impl LogManager {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
 
-                if name.ends_with(".hint") {
+                if name.ends_with(HINT_FILE_PENDING_SUFFIX) {
+                    remove_pending_hint_file(&entry.path());
+                    return false;
+                }
+
+                if name.ends_with(HINT_FILE_SUFFIX) {
                     return false;
                 }
 
@@ -383,10 +390,21 @@ impl LogFile {
     }
 
     fn get_hint_file_path(&self) -> Result<PathBuf, HintFileNameDeductionFromLogError> {
+        self.get_file_path_with_suffix(HINT_FILE_SUFFIX)
+    }
+
+    fn get_pending_hint_file_path(&self) -> Result<PathBuf, HintFileNameDeductionFromLogError> {
+        self.get_file_path_with_suffix(HINT_FILE_PENDING_SUFFIX)
+    }
+
+    fn get_file_path_with_suffix(
+        &self,
+        suffix: &str,
+    ) -> Result<PathBuf, HintFileNameDeductionFromLogError> {
         let log_dir = match self.path.parent() {
             Some(path) => path,
             None => {
-                tracing::error!("");
+                tracing::error!("Log file has no parent folder");
                 return Err(HintFileNameDeductionFromLogError::LogHasNoParentFolder);
             }
         };
@@ -394,27 +412,30 @@ impl LogFile {
         let file_stem = match self.path.file_stem() {
             Some(stem) => stem,
             None => {
-                tracing::error!("Return proper error when file stem cannot be gotten");
+                tracing::error!("Failed to get log file stem");
                 return Err(HintFileNameDeductionFromLogError::FailedToGetLogFileStem);
             }
         };
 
-        let hint_file_name = format!("{}.hint", file_stem.to_string_lossy());
-        Ok(log_dir.join(hint_file_name))
+        let file_name = format!("{}{}", file_stem.to_string_lossy(), suffix);
+        Ok(log_dir.join(file_name))
     }
 }
 
 #[derive(Debug)]
 struct HintFile {
     file: File,
+    path: PathBuf,
     index: usize,
 }
 
 impl HintFile {
     fn create_for_log_file(log_file: &LogFile) -> Result<Self, HintFileOpenError> {
-        let file = File::create(&log_file.get_hint_file_path()?)?;
+        let path = log_file.get_hint_file_path()?;
+        let pending_path = log_file.get_pending_hint_file_path()?;
+        let file = File::create(&pending_path)?;
         let index = log_file.index;
-        Ok(Self { file, index })
+        Ok(Self { file, path, index })
     }
 
     fn open_for_log_file(log_file: &LogFile) -> Result<Option<Self>, HintFileOpenError> {
@@ -424,13 +445,23 @@ impl HintFile {
         }
         let file = File::open(&path, true)?;
         let index = log_file.index;
-        Ok(Some(Self { file, index }))
+        Ok(Some(Self { file, path, index }))
     }
 
     #[cfg(test)]
     fn open(path: &PathBuf, index: usize) -> Result<Self, HintFileOpenError> {
         let file = File::open(path, true)?;
-        Ok(Self { file, index })
+        Ok(Self {
+            file,
+            path: path.clone(),
+            index,
+        })
+    }
+
+    /// Publishes a fully written hint file under its final name.
+    fn finalize(mut self) -> Result<(), HintFileOpenError> {
+        self.file.rename(&self.path)?;
+        Ok(())
     }
 
     fn get_index(&self) -> Result<IndexManager, RecordScanError> {
@@ -461,74 +492,62 @@ impl HintFile {
                 "Generating hint file for rotated log"
             );
 
-            let log = match LogFile::init(log_path.clone(), true, log_index) {
-                Ok(file) => file,
-                Err(err) => {
-                    tracing::error!(
-                        log_path = log_path.to_str(),
-                        error = ?err,
-                        "Failed to open the log file for background hint file generation"
-                    );
-                    return;
-                }
-            };
-
-            let mut hint_file = match HintFile::create_for_log_file(&log) {
-                Ok(file) => file,
-                Err(err) => {
-                    tracing::error!(
-                        log = log.path.to_str(),
-                        error = ?err,
-                        "Failed to open hint file for log"
-                    );
-                    return;
-                }
-            };
-
-            let mut index = IndexManager::new();
-            if let Err(err) = log.populate_index(&mut index, true) {
-                tracing::error!(
-                    log = log.path.to_str(),
+            match Self::write_hint_file(&log_path, log_index) {
+                Ok(()) => tracing::info!(
+                    log = log_path.to_str(),
+                    "Generated hint file for rotated log"
+                ),
+                Err(err) => tracing::error!(
+                    log = log_path.to_str(),
                     error = ?err,
-                    "Failed to populate the index from a rotated log file"
-                );
-                return;
+                    "Failed to generate hint file for rotated log"
+                ),
             }
+        });
+    }
+
+    fn write_hint_file(log_path: &Path, log_index: usize) -> Result<(), HintFileGenerationError> {
+        let log = LogFile::init(log_path.to_path_buf(), true, log_index)?;
+        let pending_path = log.get_pending_hint_file_path()?;
+
+        let result = (move || -> Result<(), HintFileGenerationError> {
+            let mut hint_file = HintFile::create_for_log_file(&log)?;
+            let mut index = IndexManager::new();
+            log.populate_index(&mut index, true)?;
 
             for (key, entry) in &index {
-                let record = match HintRecord::new(key, entry.pos) {
-                    Ok(record) => record,
-                    Err(err) => {
-                        tracing::error!(
-                            key,
-                            error = ?err,
-                            "Failed to construct hint record while generating hint file"
-                        );
-                        return;
-                    }
-                };
-
-                if let Err(err) = hint_file.file.append_buf(&record.encode()) {
-                    tracing::error!(
-                        log = log.path.to_str(),
-                        error = ?err,
-                        "Failed to write hint record to hint file"
-                    );
-                    return;
-                }
+                let record = HintRecord::new(key, entry.pos)?;
+                hint_file.file.append_buf(&record.encode())?;
             }
 
-            tracing::info!(
-                log = log.path.to_str(),
-                "Generated hint file for rotated log"
-            );
-        });
+            hint_file.finalize()?;
+            Ok(())
+        })();
+
+        if result.is_err() {
+            remove_pending_hint_file(&pending_path);
+        }
+
+        result
+    }
+}
+
+fn remove_pending_hint_file(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!(
+            path = path.to_str(),
+            error = ?err,
+            "Failed to remove pending hint file"
+        ),
     }
 }
 
 #[derive(Debug)]
 struct File {
     file: fs::File,
+    path: PathBuf,
     size_in_bytes: u64,
 }
 
@@ -543,6 +562,7 @@ impl File {
 
         Ok(Self {
             file,
+            path: path.clone(),
             size_in_bytes,
         })
     }
@@ -557,8 +577,15 @@ impl File {
 
         Ok(Self {
             file,
+            path: path.clone(),
             size_in_bytes: 0,
         })
+    }
+
+    fn rename(&mut self, new_path: &Path) -> io::Result<()> {
+        fs::rename(&self.path, new_path)?;
+        self.path = new_path.to_path_buf();
+        Ok(())
     }
 
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -650,6 +677,22 @@ enum HintFileOpenError {
     Io(#[from] io::Error),
     #[error("failed to deduct path from log file: {0:?}")]
     PathDeductionFromLog(#[from] HintFileNameDeductionFromLogError),
+}
+
+#[derive(thiserror::Error, Debug)]
+enum HintFileGenerationError {
+    #[error(transparent)]
+    LogFileInit(#[from] LogFileInitError),
+    #[error(transparent)]
+    HintFileOpen(#[from] HintFileOpenError),
+    #[error(transparent)]
+    PathDeductionFromLog(#[from] HintFileNameDeductionFromLogError),
+    #[error(transparent)]
+    RecordScan(#[from] RecordScanError),
+    #[error(transparent)]
+    RecordCreate(#[from] RecordCreateError),
+    #[error("io error: {0:?}")]
+    Io(#[from] io::Error),
 }
 
 #[cfg(test)]
