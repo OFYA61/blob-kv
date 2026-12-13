@@ -23,15 +23,16 @@ Dependency rules:
 
 ## Engine (`blob-kv-engine`)
 
-- `engine.rs`: `Engine` is a `LogManager` plus an `IndexManager`. Public API: `Engine::init`, `get`, `set`, `del`.
+- `engine.rs`: `Engine` is a `LogManager`, an `IndexManager`, and a `_lock: Lock` held for the engine's lifetime. Public API: `Engine::init`, `get`, `set`, `del`.
 - `index.rs`: `IndexManager` wraps a `HashMap<String, IndexEntry>`, where an index entry is a `(log_index, pos)` pair. It exposes `add`, `get` and `del`.
+- `lock.rs`: `Lock::acquire` creates `<data-dir>/LOCK` if needed and takes an exclusive lock on it with `std::fs::File::try_lock`. The lock is released when the `Lock` (and therefore the engine) is dropped.
 - `log.rs`: `LogManager` holds one active (writable) log file and a list of inactive (read-only) log files. Each log file knows its own index. A new log file is created when appending a record would exceed `max_log_file_size`, and `generate_index` replays every log file into an `IndexManager`.
 - `record.rs`: `Record` encoding and decoding.
 - Data directory: `<data-dir>/logs/NNNNNN.log` (six digits, starting at `000000.log`). On startup the highest-numbered file becomes the active log and the others are opened read-only.
 - Log file layout: a 16-byte header (8 magic bytes `RUSTKVDB`, 2-byte version, 6 reserved bytes) followed by records.
 - Record layout, with all integers little-endian: length (4) | version (1) | op (1) | key length (4) | value length (4) | key | value | CRC-32 (4).
 - Startup replays every log file to rebuild the index. A single corrupt record (checksum mismatch) fails `Engine::init`, so the server refuses to start.
-- Every log file is opened with an exclusive lock. A second process using the same data directory fails at startup with a lock error.
+- A second engine on the same data directory (in the same process or another one) fails `Engine::init` with `EngineInitError::Lock`, because `<data-dir>/LOCK` is already locked.
 - `del` on a missing key returns `false` and writes nothing.
 
 ## Server (`blob-kv-server`)

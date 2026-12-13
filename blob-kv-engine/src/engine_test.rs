@@ -5,6 +5,7 @@ mod test {
     use std::{
         assert_matches,
         fs::{self, OpenOptions},
+        io,
         os::unix::fs::FileExt,
         path::{Path, PathBuf},
         thread,
@@ -344,5 +345,21 @@ mod test {
 
         let value = engine.get("").expect("Failed to get key");
         assert_eq!(value, None);
+    }
+
+    #[test]
+    fn it_fails_to_start_second_engine_on_same_data_dir() {
+        let dir = get_dir();
+        let _engine = create_engine(&dir);
+
+        let result = Engine::init(create_engine_config(&dir));
+        let Err(err) = result else {
+            panic!("expected second engine initialization to fail");
+        };
+
+        assert_matches!(
+            err,
+            EngineInitError::Lock(err) if err.kind() == io::ErrorKind::WouldBlock
+        );
     }
 }
