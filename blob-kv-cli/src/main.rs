@@ -2,6 +2,7 @@ mod command;
 mod config;
 
 use blob_kv_client::{Client, Error as ClientError, Response};
+use clap::Parser;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Reedline, ReedlineError, Signal};
 
 use crate::{command::Command, config::CliConfig};
@@ -50,7 +51,7 @@ fn main() {
 }
 
 fn run(config: CliConfig) -> Result<(), CliError> {
-    let mut client = Client::connect(&config.server_addr())?;
+    let mut client = Client::connect(&format!("{}:{}", config.host, config.port))?;
 
     let mut line_editor = Reedline::create();
     let prompt = DefaultPrompt::new(DefaultPromptSegment::Empty, DefaultPromptSegment::Empty);

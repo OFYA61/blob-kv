@@ -11,4 +11,4 @@ The structure of the log file and the record shape are maintained. No changes he
 5. Generate a hint file (see [[Hint files]]) for the old log file
 ### Log file naming convention
 
-Prefer using numbers starting from 1 as the main name of the log with the `.log` file extension. Pad the name with 0s to the left so that each log file contains 6 digits in their name, e.g. `000001.log`, `000032.log`.
+Prefer using numbers starting from 0 as the main name of the log with the `.log` file extension. Pad the name with 0s to the left so that each log file contains 6 digits in their name, e.g. `000000.log`, `000032.log`. Any new log files created must have get a digit which is greater than the greatest log file index.
