@@ -105,6 +105,8 @@ Command-line arguments take precedence over environment variables.
 
 The default runtime directory, `/run/blob-kv`, requires root privileges. When running the server locally as a regular user, pass a writable directory `--runtime-dir`.
 
+The server takes an exclusive lock on `<data-dir>/LOCK` at startup. A second server using the same data directory fails to start with a lock error. The `LOCK` file is created if missing and remains after shutdown, but the lock is released when the server exits.
+
 ## Running tests
 
 ```bash

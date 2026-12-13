@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
 use bon::Builder;
 
 use crate::{
     index::{IndexEntry, IndexManager},
+    lock::Lock,
     log::{
         LOG_FILE_DEFAULT_MAX_SIZE, LogConfig, LogFileInitError, LogManager, LogManagerInitError,
         RecordScanError,
@@ -32,18 +33,24 @@ impl EngineConfig {
 pub struct Engine {
     log_manager: LogManager,
     index: IndexManager,
+    _lock: Lock,
 }
 
 impl Engine {
     pub fn init(config: EngineConfig) -> Result<Self, EngineInitError> {
         tracing::debug!("Engine initiating {:?}", config);
 
+        let lock = Lock::acquire(&config.data_dir)?;
         let log_manager = LogManager::init(config.log_config())?;
 
         let index = log_manager.generate_index()?;
 
         tracing::debug!("Engine initiated");
-        Ok(Self { log_manager, index })
+        Ok(Self {
+            log_manager,
+            index,
+            _lock: lock,
+        })
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, EngineGetError> {
@@ -108,6 +115,8 @@ impl Engine {
 
 #[derive(thiserror::Error, Debug)]
 pub enum EngineInitError {
+    #[error("failed to acquire data directory lock: {0:?}")]
+    Lock(#[from] io::Error),
     #[error("failed to initialize log manager: {0:?}")]
     LogInit(#[from] LogManagerInitError),
     #[error("failed to scan log: {0:?}")]

@@ -1,5 +1,6 @@
 mod engine;
 mod index;
+mod lock;
 mod log;
 mod record;
 
