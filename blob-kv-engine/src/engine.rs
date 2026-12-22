@@ -1,4 +1,8 @@
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 
 use bon::Builder;
 
@@ -6,7 +10,7 @@ use crate::{
     index::{IndexEntry, IndexManager},
     lock::Lock,
     log::{
-        LOG_FILE_DEFAULT_MAX_SIZE, LogConfig, LogFileInitError, LogManager, LogManagerInitError,
+        LOG_FILE_DEFAULT_MAX_SIZE, LogConfig, LogManager, LogManagerInitError, RecordAppendError,
         RecordScanError,
     },
     record::{LogRecord, RecordCreateError, RecordOp},
@@ -30,9 +34,14 @@ impl EngineConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct Engine {
-    log_manager: LogManager,
-    index: IndexManager,
+    inner: Arc<EngineInner>,
+}
+
+struct EngineInner {
+    log_manager: RwLock<LogManager>,
+    index: RwLock<IndexManager>,
     _lock: Lock,
 }
 
@@ -43,25 +52,40 @@ impl Engine {
         let lock = Lock::acquire(&config.data_dir)?;
         let log_manager = LogManager::init(config.log_config())?;
 
-        let index = log_manager.generate_index()?;
+        let index = RwLock::new(log_manager.generate_index()?);
+        let log_manager = RwLock::new(log_manager);
 
         tracing::debug!("Engine initiated");
         Ok(Self {
-            log_manager,
-            index,
-            _lock: lock,
+            inner: Arc::new(EngineInner {
+                log_manager,
+                index,
+                _lock: lock,
+            }),
         })
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, EngineGetError> {
         tracing::debug!(key, "Fetching value for key");
-        match self.index.get(key) {
-            None => Ok(None),
-            Some(entry) => {
-                let record = self.log_manager.scan_record(entry.log_index, entry.pos)?;
-                Ok(Some(record.value.clone()))
+        let entry = match self.inner.index.read() {
+            Ok(index) => match index.get(key) {
+                None => return Ok(None),
+                Some(entry) => *entry,
+            },
+            Err(err) => {
+                tracing::error!(?err, "Failed to aquire read lock on index");
+                return Err(EngineGetError::FailedToAquireIndexReadLock);
             }
-        }
+        };
+
+        let record = match self.inner.log_manager.read() {
+            Ok(log_manager) => log_manager.scan_record(entry.log_index, entry.pos)?,
+            Err(err) => {
+                tracing::error!(?err, "Failed to aquire read lock on log manager");
+                return Err(EngineGetError::FailedToAquireLogReadLock);
+            }
+        };
+        Ok(Some(record.value.clone()))
     }
 
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), EngineSetError> {
@@ -69,7 +93,13 @@ impl Engine {
 
         let record = LogRecord::new(key, value, RecordOp::Set)?;
         match self.append_log(record) {
-            Ok(index_entry) => self.index.add(key, index_entry),
+            Ok(index_entry) => match self.inner.index.write() {
+                Ok(mut index) => index.add(key, index_entry),
+                Err(err) => {
+                    tracing::error!(?err, "Failed to aquire write lock on index");
+                    return Err(EngineSetError::FailedToAquireIndexWriteLock);
+                }
+            },
             Err(err) => {
                 tracing::error!(
                     key,
@@ -88,9 +118,17 @@ impl Engine {
     pub fn del(&mut self, key: &str) -> Result<bool, EngineDelError> {
         tracing::debug!(key, "Deleting value for key");
 
-        if !self.index.contains_key(key) {
-            tracing::debug!(key, "Key not present");
-            return Ok(false);
+        match self.inner.index.read() {
+            Ok(index) => {
+                if !index.contains_key(key) {
+                    tracing::debug!(key, "Key not present");
+                    return Ok(false);
+                }
+            }
+            Err(err) => {
+                tracing::error!(?err, "Failed to aquire write lock on index");
+                return Err(EngineDelError::FailedToAquireIndexReadLock);
+            }
         }
 
         let del_record = LogRecord::new(key, "", RecordOp::Del)?;
@@ -102,14 +140,56 @@ impl Engine {
             );
             return Err(e.into());
         }
-        self.index.del(key);
 
-        tracing::debug!(key, "Deleted value for key");
+        match self.inner.index.write() {
+            Ok(mut index) => {
+                index.del(key);
+
+                tracing::debug!(key, "Deleted value for key");
+            }
+            Err(err) => {
+                tracing::error!(?err, "Failed to aquire write lock on index");
+                return Err(EngineDelError::FailedToAquireIndexWriteLock);
+            }
+        };
+
         Ok(true)
     }
 
-    fn append_log(&mut self, record: LogRecord) -> Result<IndexEntry, LogFileInitError> {
-        Ok(self.log_manager.append(&record)?.index_entry)
+    fn append_log(&mut self, record: LogRecord) -> Result<IndexEntry, EngineAppendError> {
+        match self.inner.log_manager.write() {
+            Ok(mut log_manager) => Ok(log_manager.append(&record)?.index_entry),
+            Err(err) => {
+                tracing::error!(?err, "Failed to aquire write lock on log manager");
+                Err(EngineAppendError::FailedToAquireLogWriteLock)
+            }
+        }
+    }
+}
+
+#[derive(thiserror::Error, Debug)]
+enum EngineAppendError {
+    #[error(transparent)]
+    RecordAppend(#[from] RecordAppendError),
+    #[error("failed to aquire write lock on log")]
+    FailedToAquireLogWriteLock,
+}
+
+impl From<EngineAppendError> for EngineSetError {
+    fn from(err: EngineAppendError) -> Self {
+        match err {
+            EngineAppendError::RecordAppend(err) => Self::RecordAppend(err),
+            EngineAppendError::FailedToAquireLogWriteLock => Self::FailedToAquireLogWriteLock,
+        }
+    }
+}
+
+impl From<EngineAppendError> for EngineDelError {
+    fn from(err: EngineAppendError) -> Self {
+        match err {
+            EngineAppendError::RecordAppend(err) => Self::RecordAppend(err),
+            EngineAppendError::FailedToAquireLogWriteLock => Self::FailedToAquireLogWriteLock,
+        }
     }
 }
 
@@ -127,22 +207,36 @@ pub enum EngineInitError {
 pub enum EngineGetError {
     #[error("failed to scan log: {0:?}")]
     LogScan(#[from] RecordScanError),
+    #[error("failed to aquire read lock on index")]
+    FailedToAquireIndexReadLock,
+    #[error("failed to aquire read lock on log")]
+    FailedToAquireLogReadLock,
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum EngineSetError {
     #[error("failed to append record to log: {0:?}")]
-    LogAppend(#[from] LogFileInitError),
+    RecordAppend(#[from] RecordAppendError),
     #[error("failed to create record: {0:?}")]
     RecordCreate(#[from] RecordCreateError),
+    #[error("failed to aquire write lock on index")]
+    FailedToAquireIndexWriteLock,
+    #[error("failed to aquire write lock on log")]
+    FailedToAquireLogWriteLock,
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum EngineDelError {
     #[error("failed to append record to log: {0:?}")]
-    LogAppend(#[from] LogFileInitError),
+    RecordAppend(#[from] RecordAppendError),
     #[error("failed to create record: {0:?}")]
     RecordCreate(#[from] RecordCreateError),
+    #[error("failed to aquire read lock on index")]
+    FailedToAquireIndexReadLock,
+    #[error("failed to aquire write lock on index")]
+    FailedToAquireIndexWriteLock,
+    #[error("failed to aquire write lock on log")]
+    FailedToAquireLogWriteLock,
 }
 
 #[cfg(test)]
