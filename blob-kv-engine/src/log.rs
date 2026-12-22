@@ -196,7 +196,7 @@ impl LogManager {
         }
     }
 
-    pub fn append(&mut self, record: &LogRecord) -> Result<AppendResult, LogFileInitError> {
+    pub fn append(&mut self, record: &LogRecord) -> Result<AppendResult, RecordAppendError> {
         tracing::debug!(
             key = record.key.as_str(),
             op = record.op.to_string(),
@@ -643,6 +643,14 @@ pub enum LogFileInitError {
     InvalidVersion(u16),
     #[error("invalid log file name: {0:?}")]
     InvalidFileName(PathBuf),
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum RecordAppendError {
+    #[error("io error: {0:?}")]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    LogFileInitError(#[from] LogFileInitError),
 }
 
 #[derive(thiserror::Error, Debug)]

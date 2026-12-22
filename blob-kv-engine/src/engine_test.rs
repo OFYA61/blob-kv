@@ -145,7 +145,14 @@ mod test {
         let mut engine = create_engine(&dir);
 
         engine.set("hello", "world").expect("Failed to set key");
-        let pos = engine.index.get("hello").expect("Failed to find key").pos;
+        let pos = engine
+            .inner
+            .index
+            .read()
+            .expect("Failed to acquire index read lock")
+            .get("hello")
+            .expect("Failed to find key")
+            .pos;
         let record_len = LogRecord::new("hello", "world", RecordOp::Set)
             .expect("Failed to create record")
             .encode()
@@ -311,7 +318,14 @@ mod test {
         engine.set("first", "one").expect("Failed to set key");
         engine.set("second", "two").expect("Failed to set key");
 
-        let first_pos = engine.index.get("first").expect("Failed to find key").pos;
+        let first_pos = engine
+            .inner
+            .index
+            .read()
+            .expect("Failed to acquire index read lock")
+            .get("first")
+            .expect("Failed to find key")
+            .pos;
         let first_len = LogRecord::new("first", "one", RecordOp::Set)
             .expect("Failed to create record")
             .encode()

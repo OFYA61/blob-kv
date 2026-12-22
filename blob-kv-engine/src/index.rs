@@ -1,5 +1,6 @@
 use std::collections::{HashMap, hash_map};
 
+#[derive(Debug, Clone, Copy)]
 pub struct IndexEntry {
     pub log_index: usize,
     pub pos: u64,

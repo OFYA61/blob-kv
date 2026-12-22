@@ -1,18 +1,15 @@
-use std::{fs, io::ErrorKind, net::SocketAddr, path::Path, sync::Arc};
+use std::{fs, io::ErrorKind, net::SocketAddr, path::Path};
 
 use blob_kv_engine::Engine;
 use blob_kv_protocol::{OpCode, REQUEST_HEADER_LENGTH, Request, Response, Status};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
 };
 
 use crate::error::{RequestHandleError, ToErrorResponse};
 
 pub async fn run(engine: Engine, host: &str, port: u16, runtime_dir: &Path) -> Result<(), ()> {
-    let engine = Arc::new(Mutex::new(engine));
-
     let listener = match TcpListener::bind((host, port)).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -49,7 +46,7 @@ pub async fn run(engine: Engine, host: &str, port: u16, runtime_dir: &Path) -> R
     loop {
         match listener.accept().await {
             Ok((socket, address)) => {
-                let engine = Arc::clone(&engine);
+                let engine = engine.clone();
                 tokio::spawn(async move { handle_connection(socket, engine, address).await });
             }
             Err(err) => tracing::error!("Failed to accept connection{:?}", err),
@@ -65,7 +62,7 @@ fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
     fs::write(path, port.to_string())
 }
 
-async fn handle_connection(mut socket: TcpStream, engine: Arc<Mutex<Engine>>, address: SocketAddr) {
+async fn handle_connection(mut socket: TcpStream, mut engine: Engine, address: SocketAddr) {
     tracing::info!(address = address.to_string(), "Connection accepted");
 
     loop {
@@ -80,9 +77,9 @@ async fn handle_connection(mut socket: TcpStream, engine: Arc<Mutex<Engine>>, ad
         };
 
         let response = match request.op {
-            OpCode::Set => handle_set(request, Arc::clone(&engine)).await,
-            OpCode::Get => handle_get(request, Arc::clone(&engine)).await,
-            OpCode::Delete => handle_del(request, Arc::clone(&engine)).await,
+            OpCode::Set => handle_set(request, &mut engine),
+            OpCode::Get => handle_get(request, &engine),
+            OpCode::Delete => handle_del(request, &mut engine),
         };
 
         let response = match response {
@@ -141,18 +138,14 @@ async fn read_and_parse(socket: &mut TcpStream) -> Result<Option<Request>, ()> {
 
 type HandleFunctionRetType = Result<Response, RequestHandleError>;
 
-async fn handle_set(request: Request, engine: Arc<Mutex<Engine>>) -> HandleFunctionRetType {
-    let mut engine = engine.lock().await;
-
+fn handle_set(request: Request, engine: &mut Engine) -> HandleFunctionRetType {
     match engine.set(&request.key, &request.value.unwrap_or("".to_string())) {
         Ok(_) => Ok(Response::new(Status::Stored, None)?),
         Err(err) => Err(RequestHandleError::from(err)),
     }
 }
 
-async fn handle_get(request: Request, engine: Arc<Mutex<Engine>>) -> HandleFunctionRetType {
-    let engine = engine.lock().await;
-
+fn handle_get(request: Request, engine: &Engine) -> HandleFunctionRetType {
     match engine.get(&request.key) {
         Ok(value) => match value {
             Some(value) => Ok(Response::new(Status::Ok, Some(value.as_str()))?),
@@ -162,9 +155,7 @@ async fn handle_get(request: Request, engine: Arc<Mutex<Engine>>) -> HandleFunct
     }
 }
 
-async fn handle_del(request: Request, engine: Arc<Mutex<Engine>>) -> HandleFunctionRetType {
-    let mut engine = engine.lock().await;
-
+fn handle_del(request: Request, engine: &mut Engine) -> HandleFunctionRetType {
     match engine.del(&request.key) {
         Ok(deleted) => Ok(if deleted {
             Response::new(Status::Deleted, None)?

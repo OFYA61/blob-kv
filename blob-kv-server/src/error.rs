@@ -34,6 +34,10 @@ impl ToErrorResponse for EngineGetError {
             EngineGetError::LogScan(_) => {
                 error_response(Status::InternalServerError, "failed to scan log")
             }
+            EngineGetError::FailedToAquireIndexReadLock
+            | EngineGetError::FailedToAquireLogReadLock => {
+                error_response(Status::InternalServerError, "failed to acquire lock")
+            }
         }
     }
 }
@@ -41,11 +45,15 @@ impl ToErrorResponse for EngineGetError {
 impl ToErrorResponse for EngineSetError {
     fn to_response(&self) -> Response {
         match self {
-            EngineSetError::LogAppend(_) => {
+            EngineSetError::RecordAppend(_) => {
                 error_response(Status::InternalServerError, "failed to append log")
             }
             EngineSetError::RecordCreate(err) => {
                 error_response(Status::ValueTooLarge, &err.to_string())
+            }
+            EngineSetError::FailedToAquireIndexWriteLock
+            | EngineSetError::FailedToAquireLogWriteLock => {
+                error_response(Status::InternalServerError, "failed to acquire lock")
             }
         }
     }
@@ -54,11 +62,16 @@ impl ToErrorResponse for EngineSetError {
 impl ToErrorResponse for EngineDelError {
     fn to_response(&self) -> Response {
         match self {
-            EngineDelError::LogAppend(_) => {
+            EngineDelError::RecordAppend(_) => {
                 error_response(Status::InternalServerError, "failed to append log")
             }
             EngineDelError::RecordCreate(err) => {
                 error_response(Status::ValueTooLarge, &err.to_string())
+            }
+            EngineDelError::FailedToAquireIndexReadLock
+            | EngineDelError::FailedToAquireIndexWriteLock
+            | EngineDelError::FailedToAquireLogWriteLock => {
+                error_response(Status::InternalServerError, "failed to acquire lock")
             }
         }
     }
