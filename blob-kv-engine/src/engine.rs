@@ -144,7 +144,6 @@ impl Engine {
         match self.inner.index.write() {
             Ok(mut index) => {
                 index.del(key);
-
                 tracing::debug!(key, "Deleted value for key");
             }
             Err(err) => {
