@@ -3,6 +3,7 @@ use std::{
     io::{self, Seek, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
     thread,
 };
 
@@ -10,7 +11,7 @@ use bon::Builder;
 
 use crate::{
     index::{IndexEntry, IndexManager},
-    record::{HintRecord, LogRecord, RecordCreateError, RecordDecodeError, RecordOp},
+    record::{HintRecord, LogRecord, RecordDecodeError, RecordOp},
 };
 
 const LOG_FILE_HEADER_LENGTH: usize = 16; // last 6 bytes are reserved
@@ -51,10 +52,14 @@ pub struct AppendResult {
     pub index_entry: IndexEntry,
 }
 
+struct LogCatalog {
+    active_log_reader: Arc<LogFileReader>,
+    inactive_log_readers: Vec<Arc<LogFileReader>>,
+}
+
 pub struct LogManager {
-    active_log: LogFile,
-    inactive_logs: Vec<LogFile>,
-    active_log_index: usize,
+    catalog: RwLock<Arc<LogCatalog>>,
+    active_log_writer: Mutex<LogFileWriter>,
     config: LogConfig,
 }
 
@@ -75,7 +80,7 @@ impl LogManager {
                 let name = name.to_string_lossy();
 
                 if name.ends_with(HINT_FILE_PENDING_SUFFIX) {
-                    remove_pending_hint_file(&entry.path());
+                    remove_file(&entry.path());
                     return false;
                 }
 
@@ -102,88 +107,84 @@ impl LogManager {
             log_file_names
         );
 
-        // Keep track of the active log seperatly
         let active_log_file_name = match log_file_names.pop() {
             Some(name) => name.clone(),
             None => String::from("000000.log"),
         };
 
-        let mut inactive_logs = Vec::with_capacity(log_file_names.len());
+        let mut inactive_log_readers = Vec::with_capacity(log_file_names.len());
         for (index, file_name) in log_file_names.iter().enumerate() {
             tracing::info!(name = file_name, "Opening inactive log file");
-            inactive_logs.push(LogFile::init(config.log_dir.join(file_name), true, index)?);
+            inactive_log_readers.push(Arc::new(LogFileReader::init(
+                config.log_dir.join(file_name),
+                index,
+            )?));
         }
 
         tracing::info!(name = active_log_file_name, "Opening active log file");
         let active_log_index = log_file_names.len();
-        let active_log = LogFile::init(
-            config.log_dir.join(&active_log_file_name),
-            false,
+        let active_log_path = config.log_dir.join(&active_log_file_name);
+        let active_log_writer = Mutex::new(LogFileWriter::init(
+            active_log_path.clone(),
             active_log_index,
-        )?;
+        )?);
+        let active_log_reader = Arc::new(LogFileReader::init(active_log_path, active_log_index)?);
 
         tracing::info!(
             log_dir = config.log_dir.to_str(),
             "LogManager initialization complete"
         );
         Ok(Self {
-            active_log,
-            inactive_logs,
-            active_log_index,
+            active_log_writer,
+            catalog: RwLock::new(Arc::new(LogCatalog {
+                active_log_reader,
+                inactive_log_readers,
+            })),
             config,
         })
     }
 
     pub fn generate_index(&self) -> Result<IndexManager, RecordScanError> {
         tracing::info!(
-            log_dir = self.config.log_dir.to_str(),
+            log_dir = ?self.config.log_dir,
             "Initiating full log scan"
         );
 
         let mut index_manager = IndexManager::new();
 
-        for (index, log_file) in self.inactive_logs.iter().enumerate() {
-            tracing::info!(
-                log_file_index = index,
-                path = log_file.path.to_str(),
-                "Scanning inactive log file"
-            );
+        // TODO: don't panic if getting lock for read fails
+        let catalog = self.catalog.read().unwrap();
+        let inactive_log_readers = &catalog.inactive_log_readers;
+
+        for log_file in inactive_log_readers {
             log_file.populate_index(&mut index_manager, false)?;
         }
 
-        tracing::info!(
-            path = self.active_log.path.to_str(),
-            "Scanning active log file"
-        );
-        self.active_log.populate_index(&mut index_manager, false)?;
+        catalog
+            .active_log_reader
+            .populate_index(&mut index_manager, false)?;
 
         tracing::info!(
-            log_dir = self.config.log_dir.to_str(),
+            log_dir = ?self.config.log_dir,
             "Full log scan complete"
         );
         Ok(index_manager)
     }
 
     pub fn scan_record(&self, log_index: usize, pos: u64) -> Result<LogRecord, RecordScanError> {
-        tracing::debug!(log_index = log_index, pos = pos, "Scanning record");
-        if log_index == self.inactive_logs.len() {
-            tracing::debug!(
-                log_index = log_index,
-                pos = pos,
-                log_path = self.active_log.path.to_str(),
-                "Record in active log"
-            );
-            return self.active_log.scan_record(pos);
+        tracing::debug!(log_index, pos, "Scanning record");
+
+        let catalog = Arc::clone(&self.catalog.read().unwrap());
+        let inactive_log_readers = &catalog.inactive_log_readers;
+
+        if log_index == inactive_log_readers.len() {
+            tracing::debug!(log_index, pos, "Record in active log");
+            return catalog.active_log_reader.scan_record(pos);
         }
 
-        match self.inactive_logs.get(log_index) {
+        match inactive_log_readers.get(log_index) {
             Some(log_file) => {
-                tracing::debug!(
-                    log_index = log_index,
-                    pos = pos,
-                    log_path = log_file.path.to_str(),
-                    "Record in inactive log"
-                );
+                tracing::debug!(log_index, pos, "Record in inactive log");
                 log_file.scan_record(pos)
             }
             None => {
@@ -196,102 +197,81 @@ impl LogManager {
         }
     }
 
-    pub fn append(&mut self, record: &LogRecord) -> Result<AppendResult, RecordAppendError> {
+    pub fn append(&self, record: &LogRecord) -> Result<AppendResult, RecordAppendError> {
         tracing::debug!(
-            key = record.key.as_str(),
+            key = record.key,
             op = record.op.to_string(),
             "Record append initiated"
         );
 
+        let mut active_log_writer = self.active_log_writer.lock().unwrap();
+
         if self.config.max_log_file_size
-            < record.encoded_size() + self.active_log.file.size_in_bytes
+            < record.encoded_size() + active_log_writer.file.size_in_bytes()?
         {
-            tracing::info!(
-                max_log_file_size = self.config.max_log_file_size,
-                "Maximum log file size exceeded"
-            );
+            let old_catalog = Arc::clone(&self.catalog.read().unwrap());
+            let old_active_reader = Arc::clone(&old_catalog.active_log_reader);
+            let next_index = active_log_writer.index + 1;
+            let next_log_file_number =
+                get_next_log_file_name_without_extension(&active_log_writer.file.path)
+                    .map_err(|_| RecordAppendError::InvalidNextLogFileName)?;
+            let path = active_log_writer
+                .file
+                .path
+                .with_file_name(format!("{:06}.log", next_log_file_number));
 
-            let next_log_index = self.active_log.next_log_index()?;
-            let old_active_log_path = self.active_log.path.clone();
-            let log_path = old_active_log_path.with_file_name(format!("{:06}.log", next_log_index));
-            tracing::info!(log_path = log_path.to_str(), "Creating new active log file");
-            let new_active_log = LogFile::init(log_path.clone(), false, self.active_log_index + 1)?;
-            tracing::info!(log_path = log_path.to_str(), "New active log file created");
+            let path_existed = path.exists();
+            let new_writer = LogFileWriter::init(path.clone(), next_index)?;
+            let new_reader = match LogFileReader::init(path.clone(), next_index) {
+                Ok(reader) => Arc::new(reader),
+                Err(err) => {
+                    drop(new_writer);
+                    if !path_existed
+                        && let Err(err) = fs::remove_file(&path)
+                    {
+                        tracing::error!(
+                            path = path.to_str(),
+                            ?err,
+                            "Failed to remove newly created log file after reader init failure"
+                        );
+                    }
+                    return Err(err.into());
+                }
+            };
 
-            tracing::info!(
-                path = old_active_log_path.to_str(),
-                "Marking current log as inactive"
-            );
-            self.active_log = new_active_log;
-            let new_inactive_log = LogFile::init(old_active_log_path, true, self.active_log_index)?;
+            let mut inactive_log_readers = old_catalog.inactive_log_readers.clone();
+            inactive_log_readers.push(Arc::clone(&old_active_reader));
 
-            HintFile::generate_hint_file_for_log(&new_inactive_log);
-            self.inactive_logs.push(new_inactive_log);
-            self.active_log_index += 1;
+            *self.catalog.write().unwrap() = Arc::new(LogCatalog {
+                active_log_reader: new_reader,
+                inactive_log_readers,
+            });
+
+            generate_hint_file_for_log(&old_active_reader);
+            *active_log_writer = new_writer;
         }
 
-        let pos = self.active_log.append(record)?;
-        tracing::debug!(
-            key = record.key.as_str(),
-            op = record.op.to_string(),
-            "Record appended"
-        );
-
+        let pos = active_log_writer.append(record)?;
+        tracing::debug!(record.key, op = record.op.to_string(), "Record appended");
         Ok(AppendResult {
-            index_entry: IndexEntry::new(self.active_log_index, pos),
+            index_entry: IndexEntry::new(active_log_writer.index, pos),
         })
     }
 }
 
 #[derive(Debug)]
-struct LogFile {
-    file: File,
-    path: PathBuf,
+struct LogFileReader {
+    file: FileReader,
     index: usize,
-    read_only: bool,
 }
 
-impl LogFile {
-    fn init(path: PathBuf, read_only: bool, index: usize) -> Result<Self, LogFileInitError> {
-        let exists = path.exists();
+impl LogFileReader {
+    fn init(path: PathBuf, index: usize) -> Result<Self, LogFileReaderInitError> {
+        let file = FileReader::open(path.clone())?;
+        verify_log_file_header(&path)?;
+        tracing::debug!(path = path.to_str(), "Opened LogFileReader");
 
-        let mut file = File::open(&path, read_only)?;
-
-        if exists {
-            let mut header_buf = [0u8; LOG_FILE_HEADER_LENGTH];
-            file.read_exact_at(&mut header_buf, 0)?;
-
-            if !header_buf[0..8].eq(&LOG_FILE_MAGIC_BYTES) {
-                return Err(LogFileInitError::InvalidMagic);
-            }
-
-            let version = u16::from_le_bytes(
-                header_buf[LOG_FILE_VERSION_BYTES_START
-                    ..LOG_FILE_VERSION_BYTES_START + LOG_FILE_VERSION_BYTES_LENGTH]
-                    .try_into()
-                    .unwrap(),
-            );
-            if version != LOG_FILE_VERSION_EXPECTED {
-                return Err(LogFileInitError::InvalidVersion(version));
-            }
-        } else {
-            file.append_buf(&LOG_FILE_DEFAULT_HEADER)?;
-        }
-
-        tracing::debug!(path = path.to_str(), write = !read_only, "Log file opened");
-
-        Ok(Self {
-            file,
-            read_only,
-            index,
-            path,
-        })
-    }
-
-    fn append(&mut self, record: &LogRecord) -> io::Result<u64> {
-        assert!(!self.read_only);
-        let position = self.file.append_buf(&record.encode())?;
-        Ok(position)
+        Ok(Self { file, index })
     }
 
     fn populate_index(
@@ -299,20 +279,26 @@ impl LogFile {
         index: &mut IndexManager,
         skip_hint_file: bool,
     ) -> Result<(), RecordScanError> {
+        tracing::info!(
+            self.index,
+            ?self.file.path,
+            "Scanning inactive log file"
+        );
+
         if !skip_hint_file {
-            match HintFile::open_for_log_file(self) {
+            match HintFileReader::open_for_log(self) {
                 Ok(Some(file)) => match file.get_index() {
                     Ok(hint_index) => {
                         index.merge(hint_index);
                         tracing::info!(
-                            log_path = self.path.to_str(),
+                            log = ?self.file.path,
                             "Got index from hint file generated for the log"
                         );
                         return Ok(());
                     }
                     Err(err) => {
                         tracing::error!(
-                            log_path = self.path.to_str(),
+                            log = ?self.file.path,
                             ?err,
                             "Error while reading index from hint file, falling back to reading it from the log file"
                         );
@@ -320,13 +306,13 @@ impl LogFile {
                 },
                 Ok(None) => {
                     tracing::debug!(
-                        log_path = self.path.to_str(),
+                        log = ?self.file.path,
                         "No hint file found for log, reading log file"
                     );
                 }
                 Err(err) => {
                     tracing::debug!(
-                        log_path = self.path.to_str(),
+                        log = ?self.file.path,
                         ?err,
                         "Failed to open hint file for log, reading log file"
                     );
@@ -334,7 +320,7 @@ impl LogFile {
             };
         }
 
-        let file_size = self.file.size_in_bytes;
+        let file_size = self.file.file.metadata()?.len();
         let mut offset = LOG_FILE_HEADER_LENGTH as u64;
         let mut decode_failures = Vec::new();
 
@@ -376,17 +362,9 @@ impl LogFile {
     }
 
     fn scan_record(&self, pos: u64) -> Result<LogRecord, RecordScanError> {
+        tracing::debug!(?self.file.path, pos, "Scanning record from log");
         let record = LogRecord::decode(&self.file.scan_record_bytes_at(pos)?)?;
         Ok(record)
-    }
-
-    fn next_log_index(&self) -> Result<usize, LogFileInitError> {
-        self.path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.parse::<usize>().ok())
-            .and_then(|index| index.checked_add(1))
-            .ok_or_else(|| LogFileInitError::InvalidFileName(self.path.clone()))
     }
 
     fn get_hint_file_path(&self) -> Result<PathBuf, HintFileNameDeductionFromLogError> {
@@ -401,7 +379,7 @@ impl LogFile {
         &self,
         suffix: &str,
     ) -> Result<PathBuf, HintFileNameDeductionFromLogError> {
-        let log_dir = match self.path.parent() {
+        let log_dir = match self.file.path.parent() {
             Some(path) => path,
             None => {
                 tracing::error!("Log file has no parent folder");
@@ -409,7 +387,7 @@ impl LogFile {
             }
         };
 
-        let file_stem = match self.path.file_stem() {
+        let file_stem = match self.file.path.file_stem() {
             Some(stem) => stem,
             None => {
                 tracing::error!("Failed to get log file stem");
@@ -423,53 +401,87 @@ impl LogFile {
 }
 
 #[derive(Debug)]
-struct HintFile {
-    file: File,
-    path: PathBuf,
+struct LogFileWriter {
+    file: FileWriter,
     index: usize,
 }
 
-impl HintFile {
-    fn create_for_log_file(log_file: &LogFile) -> Result<Self, HintFileOpenError> {
-        let path = log_file.get_hint_file_path()?;
-        let pending_path = log_file.get_pending_hint_file_path()?;
-        let file = File::create(&pending_path)?;
-        let index = log_file.index;
-        Ok(Self { file, path, index })
+impl LogFileWriter {
+    fn init(path: PathBuf, index: usize) -> Result<Self, LogFileWriterInitError> {
+        let exists = path.exists();
+
+        let mut file = FileWriter::open(path.clone(), false)?;
+
+        if exists {
+            verify_log_file_header(&path)?;
+        } else {
+            file.append_and_sync_buf(&LOG_FILE_DEFAULT_HEADER)?;
+        }
+
+        tracing::debug!(path = path.to_str(), "Opened LogFileWriter");
+
+        Ok(Self { file, index })
     }
 
-    fn open_for_log_file(log_file: &LogFile) -> Result<Option<Self>, HintFileOpenError> {
-        let path = log_file.get_hint_file_path()?;
+    /// Appends the record to the file and returns back the offset at which it was appended at
+    fn append(&mut self, record: &LogRecord) -> io::Result<u64> {
+        let position = self.file.append_and_sync_buf(&record.encode())?;
+        Ok(position)
+    }
+}
+
+fn get_next_log_file_name_without_extension(path: &Path) -> Result<usize, ()> {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse::<usize>().ok())
+        .and_then(|index| index.checked_add(1))
+        .ok_or(())
+}
+
+fn verify_log_file_header(path: &Path) -> Result<(), LogFileHeaderError> {
+    let file_reader = FileReader::open(path.to_path_buf())?;
+    let mut header_buf = [0u8; LOG_FILE_HEADER_LENGTH];
+    file_reader.read_exact_at(&mut header_buf, 0)?;
+
+    if !header_buf[0..8].eq(&LOG_FILE_MAGIC_BYTES) {
+        return Err(LogFileHeaderError::InvalidMagic);
+    }
+
+    let version = u16::from_le_bytes(
+        header_buf[LOG_FILE_VERSION_BYTES_START
+            ..LOG_FILE_VERSION_BYTES_START + LOG_FILE_VERSION_BYTES_LENGTH]
+            .try_into()
+            .unwrap(),
+    );
+    if version != LOG_FILE_VERSION_EXPECTED {
+        return Err(LogFileHeaderError::InvalidVersion(version));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct HintFileReader {
+    file: FileReader,
+    index: usize,
+}
+
+impl HintFileReader {
+    fn open_for_log(log: &LogFileReader) -> Result<Option<Self>, HintFileReaderOpenError> {
+        let path = log.get_hint_file_path()?;
         if !path.exists() {
             return Ok(None);
         }
-        let file = File::open(&path, true)?;
-        let index = log_file.index;
-        Ok(Some(Self { file, path, index }))
-    }
-
-    #[cfg(test)]
-    fn open(path: &PathBuf, index: usize) -> Result<Self, HintFileOpenError> {
-        let file = File::open(path, true)?;
-        Ok(Self {
-            file,
-            path: path.clone(),
-            index,
-        })
-    }
-
-    /// Publishes a fully written hint file under its final name.
-    fn finalize(mut self) -> Result<(), HintFileOpenError> {
-        self.file.rename(&self.path)?;
-        Ok(())
+        let file = FileReader::open(path)?;
+        let index = log.index;
+        Ok(Some(Self { file, index }))
     }
 
     fn get_index(&self) -> Result<IndexManager, RecordScanError> {
         let mut index = IndexManager::new();
 
-        let file_size = self.file.size_in_bytes;
+        let file_size = self.file.size_in_bytes()?;
         let mut offset = 0;
-
         while offset < file_size {
             let bytes = self.file.scan_record_bytes_at(offset)?;
             let record = HintRecord::decode(&bytes)?;
@@ -480,66 +492,110 @@ impl HintFile {
 
         Ok(index)
     }
-
-    /// Generates a `HintFile` for the given log async
-    fn generate_hint_file_for_log(rotated_log: &LogFile) {
-        let log_path = rotated_log.path.clone();
-        let log_index = rotated_log.index;
-
-        let _ = thread::spawn(move || {
-            tracing::info!(
-                log = log_path.to_str(),
-                "Generating hint file for rotated log"
-            );
-
-            match Self::write_hint_file(&log_path, log_index) {
-                Ok(()) => tracing::info!(
-                    log = log_path.to_str(),
-                    "Generated hint file for rotated log"
-                ),
-                Err(err) => tracing::error!(
-                    log = log_path.to_str(),
-                    error = ?err,
-                    "Failed to generate hint file for rotated log"
-                ),
-            }
-        });
-    }
-
-    fn write_hint_file(log_path: &Path, log_index: usize) -> Result<(), HintFileGenerationError> {
-        let log = LogFile::init(log_path.to_path_buf(), true, log_index)?;
-        let pending_path = log.get_pending_hint_file_path()?;
-
-        let result = (move || -> Result<(), HintFileGenerationError> {
-            let mut hint_file = HintFile::create_for_log_file(&log)?;
-            let mut index = IndexManager::new();
-            log.populate_index(&mut index, true)?;
-
-            for (key, entry) in &index {
-                let record = HintRecord::new(key, entry.pos)?;
-                hint_file.file.append_buf(&record.encode())?;
-            }
-
-            hint_file.finalize()?;
-            Ok(())
-        })();
-
-        if result.is_err() {
-            remove_pending_hint_file(&pending_path);
-        }
-
-        result
-    }
 }
 
-fn remove_pending_hint_file(path: &Path) {
+/// Generates a `HintFile` for the given log async
+fn generate_hint_file_for_log(rotated_log: &LogFileReader) {
+    let log_path = rotated_log.file.path.clone();
+    let log_index = rotated_log.index;
+
+    let _ = thread::spawn(move || {
+        tracing::info!(?log_path, log_index, "Generating hint file for rotated log");
+
+        let log_reader = match LogFileReader::init(log_path.clone(), log_index) {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::error!(
+                    ?err,
+                    "Failed to open LogFileReader for generating hint file"
+                );
+                return;
+            }
+        };
+        let pending_hint_path = match log_reader.get_pending_hint_file_path() {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::error!(
+                    ?err,
+                    "Failed to get pending hint file path from log file path"
+                );
+                return;
+            }
+        };
+        let final_hint_path = match log_reader.get_hint_file_path() {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::error!(?err, "Failed to get hint file path from log file path");
+                return;
+            }
+        };
+
+        let mut hint_writer = match FileWriter::open(pending_hint_path.clone(), true) {
+            Ok(fw) => fw,
+            Err(err) => {
+                tracing::error!(?err, "Failed to open file writer for hint file");
+                return;
+            }
+        };
+
+        let result = move || -> Result<(), ()> {
+            // FIX: this ignores deletion being made, so a value which was deleted on this log but
+            // was present on a previous hint file will be present on startup because of this.
+            // Consider adding deletion tombstones on hint files.
+            let mut index = IndexManager::new();
+            if let Err(err) = log_reader.populate_index(&mut index, true) {
+                tracing::error!(
+                    ?err,
+                    "Failed to read index from log file for hint file generation"
+                );
+                return Err(());
+            }
+
+            for (key, entry) in &index {
+                let record = match HintRecord::new(key, entry.pos) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::error!(?err, key, entry.pos, "Failed to create HintRecord");
+                        return Err(());
+                    }
+                };
+                if let Err(err) = hint_writer.append_buf(&record.encode()) {
+                    tracing::error!(?err, "Failed to append HintRecord to hint file");
+                    return Err(());
+                }
+            }
+
+            if let Err(err) = hint_writer.sync() {
+                tracing::error!(?err, "Failed to sync newly created hint file");
+                return Err(());
+            }
+
+            if let Err(err) = fs::rename(&hint_writer.path, &final_hint_path) {
+                tracing::error!(from=?hint_writer.path, to=?final_hint_path, ?err, "Failed to rename hint file to finalize it");
+                return Err(());
+            }
+
+            Ok(())
+        }();
+
+        if result.is_err() {
+            remove_file(&pending_hint_path);
+            tracing::error!(?log_path, "Failed to generate hint file for rotated log");
+            return;
+        }
+
+        tracing::info!(?log_path, "Generated hint file for rotated log");
+    });
+}
+
+fn remove_file(path: &Path) {
     tracing::warn!(path = path.to_str(), "Removing pending hint file");
 
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => tracing::warn!(
-            path = path.to_str(),
+            ?path,
             error = ?err,
             "Failed to remove pending hint file"
         ),
@@ -547,102 +603,121 @@ fn remove_pending_hint_file(path: &Path) {
 }
 
 #[derive(Debug)]
-struct File {
+struct FileReader {
     file: fs::File,
     path: PathBuf,
-    size_in_bytes: u64,
 }
 
-impl File {
-    fn open(path: &PathBuf, read_only: bool) -> io::Result<Self> {
+impl FileReader {
+    fn open(path: PathBuf) -> io::Result<Self> {
         let file = fs::OpenOptions::new()
-            .create(!read_only)
+            .create(false)
+            .write(false)
+            .append(false)
             .read(true)
-            .append(!read_only)
-            .open(path)?;
-        let size_in_bytes = file.metadata()?.len();
-
-        Ok(Self {
-            file,
-            path: path.clone(),
-            size_in_bytes,
-        })
-    }
-
-    fn create(path: &PathBuf) -> io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)?;
-
-        Ok(Self {
-            file,
-            path: path.clone(),
-            size_in_bytes: 0,
-        })
-    }
-
-    fn rename(&mut self, new_path: &Path) -> io::Result<()> {
-        fs::rename(&self.path, new_path)?;
-        self.path = new_path.to_path_buf();
-        Ok(())
+            .open(&path)?;
+        Ok(Self { file, path })
     }
 
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.file.read_exact_at(buf, offset)
     }
 
-    /// Sets the cursor to the end and writes, returns the starting position of the written buffer
-    fn append_buf(&mut self, buf: &[u8]) -> io::Result<u64> {
-        let pos = self.file.seek(io::SeekFrom::End(0))?;
-        self.write_all(buf)?;
-        self.size_in_bytes += buf.len() as u64;
-        Ok(pos)
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.file.write_all(buf)?;
-        self.file.sync_data()?;
-        Ok(())
-    }
-
     fn scan_record_bytes_at(&self, pos: u64) -> Result<Vec<u8>, RecordScanError> {
         // Each record in the engine starts with 4 bytes that determine it's length
         let mut len_buf = [0u8; 4];
-        self.file.read_exact_at(&mut len_buf, pos)?;
+        self.read_exact_at(&mut len_buf, pos)?;
 
         let len = u32::from_le_bytes(len_buf);
-        if pos > self.size_in_bytes || self.size_in_bytes - pos < len as u64 {
+        if pos + len as u64 > self.file.metadata()?.len() {
             return Err(RecordScanError::UnexpectedEOF);
         }
-
         let mut buffer = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut buffer, pos)?;
+        self.read_exact_at(&mut buffer, pos)?;
 
         Ok(buffer)
+    }
+
+    fn size_in_bytes(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+}
+
+#[derive(Debug)]
+struct FileWriter {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl FileWriter {
+    /// If `truncate` is `true`, if a pervious file existed, it's contents will be discared
+    fn open(path: PathBuf, truncate: bool) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!truncate)
+            .truncate(truncate)
+            .open(&path)?;
+        Ok(Self { file, path })
+    }
+
+    fn append_and_sync_buf(&mut self, buf: &[u8]) -> io::Result<u64> {
+        let pos = self.file.seek(io::SeekFrom::End(0))?;
+        self.file.write_all(buf)?;
+        self.sync()?;
+        Ok(pos)
+    }
+
+    fn append_buf(&mut self, buf: &[u8]) -> io::Result<u64> {
+        let pos = self.file.seek(io::SeekFrom::End(0))?;
+        self.file.write_all(buf)?;
+        Ok(pos)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn size_in_bytes(&self) -> io::Result<u64> {
+        // TODO: find ways to avoid calling `metadata` to skip a syscall
+        Ok(self.file.metadata()?.len())
     }
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum LogManagerInitError {
     #[error(transparent)]
-    LogFileInitError(#[from] LogFileInitError),
+    LogFileWriterInitError(#[from] LogFileWriterInitError),
+    #[error(transparent)]
+    LogFileReaderInitError(#[from] LogFileReaderInitError),
     #[error("io error: {0:?}")]
     Io(#[from] io::Error),
 }
 
 #[derive(thiserror::Error, Debug)]
-pub enum LogFileInitError {
+pub enum LogFileHeaderError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("Got invalid magic for log file")]
+    InvalidMagic,
+    #[error("Got invalid version for log file {0}")]
+    InvalidVersion(u16),
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum LogFileReaderInitError {
     #[error("io error: {0:?}")]
     Io(#[from] io::Error),
-    #[error("invalid magic")]
-    InvalidMagic,
-    #[error("invalid version '{0}'")]
-    InvalidVersion(u16),
-    #[error("invalid log file name: {0:?}")]
-    InvalidFileName(PathBuf),
+    #[error(transparent)]
+    Header(#[from] LogFileHeaderError),
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum LogFileWriterInitError {
+    #[error("io error: {0:?}")]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Header(#[from] LogFileHeaderError),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -650,7 +725,11 @@ pub enum RecordAppendError {
     #[error("io error: {0:?}")]
     Io(#[from] io::Error),
     #[error(transparent)]
-    LogFileInitError(#[from] LogFileInitError),
+    LogFileWriterInitError(#[from] LogFileWriterInitError),
+    #[error(transparent)]
+    LogFileReaderInitError(#[from] LogFileReaderInitError),
+    #[error("invalid next log file name for rotating log")]
+    InvalidNextLogFileName,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -663,7 +742,7 @@ pub enum RecordScanError {
     DecodingFailures(Vec<RecordDecodeFailure>),
     #[error("invalid log file index: {0:?}")]
     InvalidLogIndex(usize),
-    #[error("Unexpected EOF")]
+    #[error("unexpected EOF")]
     UnexpectedEOF,
 }
 
@@ -682,27 +761,11 @@ enum HintFileNameDeductionFromLogError {
 }
 
 #[derive(thiserror::Error, Debug)]
-enum HintFileOpenError {
+enum HintFileReaderOpenError {
     #[error("io error: {0:?}")]
     Io(#[from] io::Error),
     #[error("failed to deduct path from log file: {0:?}")]
     PathDeductionFromLog(#[from] HintFileNameDeductionFromLogError),
-}
-
-#[derive(thiserror::Error, Debug)]
-enum HintFileGenerationError {
-    #[error(transparent)]
-    LogFileInit(#[from] LogFileInitError),
-    #[error(transparent)]
-    HintFileOpen(#[from] HintFileOpenError),
-    #[error(transparent)]
-    PathDeductionFromLog(#[from] HintFileNameDeductionFromLogError),
-    #[error(transparent)]
-    RecordScan(#[from] RecordScanError),
-    #[error(transparent)]
-    RecordCreate(#[from] RecordCreateError),
-    #[error("io error: {0:?}")]
-    Io(#[from] io::Error),
 }
 
 #[cfg(test)]
