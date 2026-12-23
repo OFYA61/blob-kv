@@ -220,8 +220,24 @@ impl LogManager {
                 .path
                 .with_file_name(format!("{:06}.log", next_log_file_number));
 
-            let new_reader = Arc::new(LogFileReader::init(path.clone(), next_index)?);
-            let new_writer = LogFileWriter::init(path, next_index)?;
+            let path_existed = path.exists();
+            let new_writer = LogFileWriter::init(path.clone(), next_index)?;
+            let new_reader = match LogFileReader::init(path.clone(), next_index) {
+                Ok(reader) => Arc::new(reader),
+                Err(err) => {
+                    drop(new_writer);
+                    if !path_existed
+                        && let Err(err) = fs::remove_file(&path)
+                    {
+                        tracing::error!(
+                            path = path.to_str(),
+                            ?err,
+                            "Failed to remove newly created log file after reader init failure"
+                        );
+                    }
+                    return Err(err.into());
+                }
+            };
 
             let mut inactive_log_readers = old_catalog.inactive_log_readers.clone();
             inactive_log_readers.push(Arc::clone(&old_active_reader));
