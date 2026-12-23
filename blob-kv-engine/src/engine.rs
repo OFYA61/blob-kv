@@ -40,7 +40,7 @@ pub struct Engine {
 }
 
 struct EngineInner {
-    log_manager: RwLock<LogManager>,
+    log_manager: LogManager,
     index: RwLock<IndexManager>,
     _lock: Lock,
 }
@@ -53,7 +53,6 @@ impl Engine {
         let log_manager = LogManager::init(config.log_config())?;
 
         let index = RwLock::new(log_manager.generate_index()?);
-        let log_manager = RwLock::new(log_manager);
 
         tracing::debug!("Engine initiated");
         Ok(Self {
@@ -78,13 +77,10 @@ impl Engine {
             }
         };
 
-        let record = match self.inner.log_manager.read() {
-            Ok(log_manager) => log_manager.scan_record(entry.log_index, entry.pos)?,
-            Err(err) => {
-                tracing::error!(?err, "Failed to aquire read lock on log manager");
-                return Err(EngineGetError::FailedToAquireLogReadLock);
-            }
-        };
+        let record = self
+            .inner
+            .log_manager
+            .scan_record(entry.log_index, entry.pos)?;
         Ok(Some(record.value.clone()))
     }
 
@@ -156,13 +152,7 @@ impl Engine {
     }
 
     fn append_log(&mut self, record: LogRecord) -> Result<IndexEntry, EngineAppendError> {
-        match self.inner.log_manager.write() {
-            Ok(mut log_manager) => Ok(log_manager.append(&record)?.index_entry),
-            Err(err) => {
-                tracing::error!(?err, "Failed to aquire write lock on log manager");
-                Err(EngineAppendError::FailedToAquireLogWriteLock)
-            }
-        }
+        Ok(self.inner.log_manager.append(&record)?.index_entry)
     }
 }
 
@@ -170,15 +160,12 @@ impl Engine {
 enum EngineAppendError {
     #[error(transparent)]
     RecordAppend(#[from] RecordAppendError),
-    #[error("failed to aquire write lock on log")]
-    FailedToAquireLogWriteLock,
 }
 
 impl From<EngineAppendError> for EngineSetError {
     fn from(err: EngineAppendError) -> Self {
         match err {
             EngineAppendError::RecordAppend(err) => Self::RecordAppend(err),
-            EngineAppendError::FailedToAquireLogWriteLock => Self::FailedToAquireLogWriteLock,
         }
     }
 }
@@ -187,7 +174,6 @@ impl From<EngineAppendError> for EngineDelError {
     fn from(err: EngineAppendError) -> Self {
         match err {
             EngineAppendError::RecordAppend(err) => Self::RecordAppend(err),
-            EngineAppendError::FailedToAquireLogWriteLock => Self::FailedToAquireLogWriteLock,
         }
     }
 }

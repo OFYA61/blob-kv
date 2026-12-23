@@ -23,29 +23,40 @@ mod test_log_file {
             .expect("Failed to write default header to log");
     }
 
-    fn create_log(dir: &TempDir, read_only: bool) -> LogFile {
-        LogFile::init(dir.path().join(LOG), read_only, LOG_INDEX).expect("Failed to initialize log")
+    fn create_log_reader(dir: &TempDir) -> LogFileReader {
+        LogFileReader::init(dir.path().join(LOG), LOG_INDEX)
+            .expect("Failed to initialize log reader")
+    }
+
+    fn create_log_writer(dir: &TempDir) -> LogFileWriter {
+        LogFileWriter::init(dir.path().join(LOG), LOG_INDEX)
+            .expect("Failed to initalize log writer")
     }
 
     #[test]
-    fn it_creates_new_log_when_initializing() {
+    fn it_creates_new_log_when_initializing_writer() {
         let dir = get_dir();
         let path = dir.path().join(LOG);
-        let log = create_log(&dir, false);
+        assert!(!path.exists());
+        let writer = create_log_writer(&dir);
         assert!(path.exists());
-        assert_eq!(log.index, LOG_INDEX);
-
-        drop(log);
-        let log = create_log(&dir, true);
-        assert_eq!(log.index, LOG_INDEX);
+        assert_eq!(writer.index, LOG_INDEX);
     }
 
     #[test]
-    fn it_opens_existing_log_when_initializing() {
+    fn it_opens_existing_log_when_initializing_writer() {
         let dir = get_dir();
         create_empty_log(&dir);
-        let log = create_log(&dir, true);
-        assert_eq!(log.index, LOG_INDEX);
+        let writer = create_log_writer(&dir);
+        assert_eq!(writer.index, LOG_INDEX);
+    }
+
+    #[test]
+    fn it_opens_existing_log_when_initializing_reader() {
+        let dir = get_dir();
+        create_empty_log(&dir);
+        let reader = create_log_reader(&dir);
+        assert_eq!(reader.index, LOG_INDEX);
     }
 
     #[test]
@@ -57,8 +68,20 @@ mod test_log_file {
         file.write_all(&header)
             .expect("Failed to write header to log");
 
-        let result = LogFile::init(dir.path().join(LOG), true, LOG_INDEX);
-        assert_matches!(result, Err(LogFileInitError::InvalidMagic));
+        let result = LogFileReader::init(dir.path().join(LOG), LOG_INDEX);
+        assert_matches!(
+            result,
+            Err(LogFileReaderInitError::Header(
+                LogFileHeaderError::InvalidMagic
+            ))
+        );
+        let result = LogFileWriter::init(dir.path().join(LOG), LOG_INDEX);
+        assert_matches!(
+            result,
+            Err(LogFileWriterInitError::Header(
+                LogFileHeaderError::InvalidMagic
+            ))
+        );
     }
 
     #[test]
@@ -70,35 +93,50 @@ mod test_log_file {
         file.write_all(&header)
             .expect("Failed to write header to log");
 
-        let result = LogFile::init(dir.path().join(LOG), true, LOG_INDEX);
-        assert_matches!(result, Err(LogFileInitError::InvalidVersion(255)));
+        let result = LogFileReader::init(dir.path().join(LOG), LOG_INDEX);
+        assert_matches!(
+            result,
+            Err(LogFileReaderInitError::Header(
+                LogFileHeaderError::InvalidVersion(255)
+            ))
+        );
+        let result = LogFileWriter::init(dir.path().join(LOG), LOG_INDEX);
+        assert_matches!(
+            result,
+            Err(LogFileWriterInitError::Header(
+                LogFileHeaderError::InvalidVersion(255)
+            ))
+        );
     }
 
     #[test]
     fn it_appends() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader = create_log_reader(&dir);
 
         let record = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
 
-        let pos1 = log.append(&record).expect("Failed to append record");
+        let pos1 = writer.append(&record).expect("Failed to append record");
         assert_eq!(pos1, LOG_FILE_HEADER_LENGTH as u64);
-        let record_scan = log.scan_record(pos1).expect("Failed to scan record");
+
+        let record_scan = reader.scan_record(pos1).expect("Failed to scan record");
         assert_eq!(record, record_scan);
     }
 
     #[test]
     fn it_appends_and_retrieves_multiple_records() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader = create_log_reader(&dir);
 
         let record1 = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = LogRecord::new("hello2", "world2", RecordOp::Set).unwrap();
         let record3 = LogRecord::new("hello3", "", RecordOp::Set).unwrap();
 
-        let pos1 = log.append(&record1).expect("Failed to append record1");
-        let pos2 = log.append(&record2).expect("Failed to append record2");
-        let pos3 = log.append(&record3).expect("Failed to append record3");
+        let pos1 = writer.append(&record1).expect("Failed to append record1");
+        let pos2 = writer.append(&record2).expect("Failed to append record2");
+        let pos3 = writer.append(&record3).expect("Failed to append record3");
 
         assert_eq!(pos1, LOG_FILE_HEADER_LENGTH as u64);
         assert_eq!(
@@ -110,9 +148,9 @@ mod test_log_file {
             (LOG_FILE_HEADER_LENGTH + record1.encode().len() + record2.encode().len()) as u64
         );
 
-        let record1_scan = log.scan_record(pos1).expect("Failed to scan record1");
-        let record2_scan = log.scan_record(pos2).expect("Failed to scan record2");
-        let record3_scan = log.scan_record(pos3).expect("Failed to scan record3");
+        let record1_scan = reader.scan_record(pos1).expect("Failed to scan record1");
+        let record2_scan = reader.scan_record(pos2).expect("Failed to scan record2");
+        let record3_scan = reader.scan_record(pos3).expect("Failed to scan record3");
         assert_eq!(record1, record1_scan);
         assert_eq!(record2, record2_scan);
         assert_eq!(record3, record3_scan);
@@ -121,18 +159,20 @@ mod test_log_file {
     #[test]
     fn it_populates_index_with_multiple_records() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader = create_log_reader(&dir);
 
         let record1 = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = LogRecord::new("hello2", "", RecordOp::Set).unwrap();
         let record3 = LogRecord::new("hello3", "world3", RecordOp::Set).unwrap();
 
-        let pos1 = log.append(&record1).expect("Failed to append record1");
-        let pos2 = log.append(&record2).expect("Failed to append record2");
-        let pos3 = log.append(&record3).expect("Failed to append record3");
+        let pos1 = writer.append(&record1).expect("Failed to append record1");
+        let pos2 = writer.append(&record2).expect("Failed to append record2");
+        let pos3 = writer.append(&record3).expect("Failed to append record3");
 
         let mut index = IndexManager::new();
-        log.populate_index(&mut index, false)
+        reader
+            .populate_index(&mut index, true)
             .expect("Failed to populate index");
 
         for (record, pos) in [(&record1, pos1), (&record2, pos2), (&record3, pos3)] {
@@ -147,16 +187,22 @@ mod test_log_file {
     #[test]
     fn it_keeps_the_latest_index_entry_for_duplicate_keys() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader = create_log_reader(&dir);
 
         let first = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
         let second = LogRecord::new("hello", "mars", RecordOp::Set).unwrap();
 
-        log.append(&first).expect("Failed to append first record");
-        let second_pos = log.append(&second).expect("Failed to append second record");
+        writer
+            .append(&first)
+            .expect("Failed to append first record");
+        let second_pos = writer
+            .append(&second)
+            .expect("Failed to append second record");
 
         let mut index = IndexManager::new();
-        log.populate_index(&mut index, false)
+        reader
+            .populate_index(&mut index, true)
             .expect("Failed to populate index");
 
         let entry = index.get("hello").expect("Failed to find record in index");
@@ -167,16 +213,18 @@ mod test_log_file {
     #[test]
     fn it_removes_deleted_keys_when_populating_index() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader = create_log_reader(&dir);
 
         let set = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
         let del = LogRecord::new("hello", "", RecordOp::Del).unwrap();
 
-        log.append(&set).expect("Failed to append set record");
-        log.append(&del).expect("Failed to append delete record");
+        writer.append(&set).expect("Failed to append set record");
+        writer.append(&del).expect("Failed to append delete record");
 
         let mut index = IndexManager::new();
-        log.populate_index(&mut index, false)
+        reader
+            .populate_index(&mut index, true)
             .expect("Failed to populate index");
 
         assert!(index.get("hello").is_none());
@@ -185,30 +233,32 @@ mod test_log_file {
     #[test]
     fn it_rejects_invalid_record_positions() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader = create_log_reader(&dir);
 
         let record = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
-        let pos = log.append(&record).expect("Failed to append record");
+        let pos = writer.append(&record).expect("Failed to append record");
 
-        let result = log.scan_record(pos + 1);
+        let result = reader.scan_record(pos + 1);
         assert_matches!(result, Err(_));
     }
 
     #[test]
     fn it_fails_populating_index_when_records_are_corrupt() {
         let dir = get_dir();
-        let mut log = create_log(&dir, false);
+        let mut writer = create_log_writer(&dir);
+        let reader =
+            LogFileReader::init(dir.path().join(LOG), LOG_INDEX).expect("Failed to reopen log");
 
         let record1 = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
         let record2 = LogRecord::new("hello2", "", RecordOp::Set).unwrap();
         let record3 = LogRecord::new("hello3", "world3", RecordOp::Set).unwrap();
 
-        let pos1 = log.append(&record1).expect("Failed to append record1");
-        let pos2 = log.append(&record2).expect("Failed to append record2");
-        let pos3 = log.append(&record3).expect("Failed to append record3");
+        let pos1 = writer.append(&record1).expect("Failed to append record1");
+        let pos2 = writer.append(&record2).expect("Failed to append record2");
+        let pos3 = writer.append(&record3).expect("Failed to append record3");
 
         // Close the log and modify the checksums of record1 and record3
-        drop(log);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -226,13 +276,9 @@ mod test_log_file {
 
         corrupt(pos2 - 1);
         corrupt(pos3 + record3.encode().len() as u64 - 1);
-        drop(file);
 
-        let log =
-            LogFile::init(dir.path().join(LOG), true, LOG_INDEX).expect("Failed to reopen log");
         let mut index = IndexManager::new();
-
-        let result = log.populate_index(&mut index, false);
+        let result = reader.populate_index(&mut index, true);
         assert_matches!(
             result,
             Err(RecordScanError::DecodingFailures(failures))
@@ -243,88 +289,13 @@ mod test_log_file {
                     && failures[1].error == RecordDecodeError::ChecksumMismatch
         );
     }
-
-    #[test]
-    fn it_keeps_hint_file_pending_until_finalized() {
-        let dir = get_dir();
-        let mut log = create_log(&dir, false);
-
-        let first = LogRecord::new("alpha", "one", RecordOp::Set).unwrap();
-        let second = LogRecord::new("beta", "two", RecordOp::Set).unwrap();
-        let first_pos = log.append(&first).expect("Failed to append first record");
-        let second_pos = log.append(&second).expect("Failed to append second record");
-
-        let hint_path = log
-            .get_hint_file_path()
-            .expect("Failed to deduce hint file path");
-        let pending_path = log
-            .get_pending_hint_file_path()
-            .expect("Failed to deduce pending hint file path");
-
-        let mut hint_file =
-            HintFile::create_for_log_file(&log).expect("Failed to create pending hint file");
-
-        assert!(pending_path.is_file());
-        assert!(!hint_path.exists());
-
-        for (record, pos) in [(&first, first_pos), (&second, second_pos)] {
-            let hint_record =
-                HintRecord::new(&record.key, pos).expect("Failed to create hint record");
-            hint_file
-                .file
-                .append_buf(&hint_record.encode())
-                .expect("Failed to append hint record");
-        }
-
-        hint_file.finalize().expect("Failed to finalize hint file");
-
-        assert!(!pending_path.exists());
-        assert!(hint_path.is_file());
-
-        let index = HintFile::open(&hint_path, LOG_INDEX)
-            .expect("Failed to open finalized hint file")
-            .get_index()
-            .expect("Failed to read finalized hint file");
-
-        let first_entry = index.get(&first.key).expect("Failed to find first key");
-        assert_eq!(first_entry.log_index, LOG_INDEX);
-        assert_eq!(first_entry.pos, first_pos);
-
-        let second_entry = index.get(&second.key).expect("Failed to find second key");
-        assert_eq!(second_entry.log_index, LOG_INDEX);
-        assert_eq!(second_entry.pos, second_pos);
-    }
-}
-
-#[cfg(test)]
-mod test_file {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn it_renames_file() {
-        let dir = tempdir().expect("Failed to create temporary dir");
-        let path = dir.path().join("before");
-        let new_path = dir.path().join("after");
-
-        let mut file = File::create(&path).expect("Failed to create file");
-        file.append_buf(b"contents")
-            .expect("Failed to write to file");
-        file.rename(&new_path).expect("Failed to rename file");
-
-        assert!(!path.exists());
-        assert!(new_path.exists());
-        assert_eq!(
-            fs::read(&new_path).expect("Failed to read renamed file"),
-            b"contents"
-        );
-    }
 }
 
 #[cfg(test)]
 mod test_log_manager {
     use std::{
         path::Path,
+        sync::Arc,
         time::{Duration, Instant},
     };
 
@@ -388,14 +359,21 @@ mod test_log_manager {
         assert_eq!(entry.pos, pos);
     }
 
-    fn wait_for_hint_index(log_file: &LogFile, expected_entries: usize) -> IndexManager {
-        let hint_path = log_file
-            .get_hint_file_path()
-            .expect("Failed to deduce hint file path");
+    fn inactive_log_reader(manager: &LogManager, index: usize) -> Arc<LogFileReader> {
+        Arc::clone(
+            &manager
+                .catalog
+                .read()
+                .expect("Failed to get read lock on catalog")
+                .inactive_log_readers[index],
+        )
+    }
+
+    fn wait_for_hint_index(log_file: &LogFileReader, expected_entries: usize) -> IndexManager {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         loop {
-            if let Ok(hint_file) = HintFile::open(&hint_path, log_file.index)
+            if let Ok(Some(hint_file)) = HintFileReader::open_for_log(log_file)
                 && let Ok(index) = hint_file.get_index()
                 && index.into_iter().count() == expected_entries
             {
@@ -430,7 +408,7 @@ mod test_log_manager {
     #[test]
     fn it_generates_hint_file_with_expected_index() {
         let dir = get_dir();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
 
         let first = LogRecord::new("alpha", "one", RecordOp::Set).unwrap();
         let second = LogRecord::new("beta", "two", RecordOp::Set).unwrap();
@@ -446,7 +424,8 @@ mod test_log_manager {
             .append(&third)
             .expect("Failed to append record that triggers rotation");
 
-        let hint_index = wait_for_hint_index(&manager.inactive_logs[0], 2);
+        let log_file = inactive_log_reader(&manager, 0);
+        let hint_index = wait_for_hint_index(&log_file, 2);
 
         assert_index_entry(&hint_index, &first.key, 0, LOG_FILE_HEADER_LENGTH as u64);
         assert_index_entry(
@@ -460,7 +439,7 @@ mod test_log_manager {
     #[test]
     fn it_reads_hint_file_when_generating_index_after_reopen() {
         let dir = get_dir();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
 
         let first = LogRecord::new("alpha", "one", RecordOp::Set).unwrap();
         let second = LogRecord::new("beta", "two", RecordOp::Set).unwrap();
@@ -476,7 +455,8 @@ mod test_log_manager {
             .append(&third)
             .expect("Failed to append record that triggers rotation");
 
-        let hint_index = wait_for_hint_index(&manager.inactive_logs[0], 2);
+        let log_file = inactive_log_reader(&manager, 0);
+        let hint_index = wait_for_hint_index(&log_file, 2);
         assert_index_entry(&hint_index, &first.key, 0, LOG_FILE_HEADER_LENGTH as u64);
         assert_index_entry(
             &hint_index,
@@ -512,7 +492,7 @@ mod test_log_manager {
     #[test]
     fn it_removes_stale_pending_hint_file_when_reopening() {
         let dir = get_dir();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
 
         let first = LogRecord::new("alpha", "one", RecordOp::Set).unwrap();
         let second = LogRecord::new("beta", "two", RecordOp::Set).unwrap();
@@ -528,14 +508,15 @@ mod test_log_manager {
             .append(&third)
             .expect("Failed to append record that triggers rotation");
 
-        let hint_path = manager.inactive_logs[0]
+        let log_file = inactive_log_reader(&manager, 0);
+        let hint_path = log_file
             .get_hint_file_path()
             .expect("Failed to deduce hint file path");
-        let pending_path = manager.inactive_logs[0]
+        let pending_path = log_file
             .get_pending_hint_file_path()
             .expect("Failed to deduce pending hint file path");
 
-        wait_for_hint_index(&manager.inactive_logs[0], 2);
+        wait_for_hint_index(&log_file, 2);
         drop(manager);
 
         // Simulate an interrupted hint file generation by leaving only a
@@ -567,13 +548,14 @@ mod test_log_manager {
     fn it_creates_new_log_files_when_appending_records() {
         let dir = get_dir();
         let records = create_records();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         for record in &records {
             manager.append(record).expect("Failed to append record");
         }
 
-        let hint_index = wait_for_hint_index(&manager.inactive_logs[0], 3);
+        let log_file = inactive_log_reader(&manager, 0);
+        let hint_index = wait_for_hint_index(&log_file, 3);
         for (record, (_, pos)) in records.iter().zip(expected_locations(&records)).take(3) {
             assert_index_entry(&hint_index, &record.key, 0, pos);
         }
@@ -596,7 +578,7 @@ mod test_log_manager {
         let dir = get_dir();
         create_empty_log(&dir, "000005.log");
 
-        let mut manager = create_manager(&dir, 40);
+        let manager = create_manager(&dir, 40);
         let first = LogRecord::new("first", "one", RecordOp::Set).unwrap();
         let second = LogRecord::new("second", "two", RecordOp::Set).unwrap();
 
@@ -624,13 +606,14 @@ mod test_log_manager {
     fn it_generates_index_after_reopening_log_files() {
         let dir = get_dir();
         let records = create_records();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         for record in &records {
             manager.append(record).expect("Failed to append record");
         }
 
-        let hint_index = wait_for_hint_index(&manager.inactive_logs[0], 3);
+        let log_file = inactive_log_reader(&manager, 0);
+        let hint_index = wait_for_hint_index(&log_file, 3);
         for (record, (_, pos)) in records.iter().zip(expected_locations(&records)).take(3) {
             assert_index_entry(&hint_index, &record.key, 0, pos);
         }
@@ -647,14 +630,14 @@ mod test_log_manager {
     #[test]
     fn it_appends_and_scans_a_record_after_reopening_log_files() {
         let dir = get_dir();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         for record in &create_records() {
             manager.append(record).expect("Failed to append record");
         }
         drop(manager);
 
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
         let record = LogRecord::new("after-reopen", "appended", RecordOp::Set).unwrap();
 
         let entry = manager
@@ -672,7 +655,7 @@ mod test_log_manager {
     fn it_scans_records_from_inactive_log_files_after_reopening() {
         let dir = get_dir();
         let records = create_records();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         for record in &records {
             manager.append(record).expect("Failed to append record");
@@ -693,7 +676,7 @@ mod test_log_manager {
     #[test]
     fn it_keeps_the_latest_index_entry_for_duplicate_keys() {
         let dir = get_dir();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         let first = LogRecord::new("key", "first", RecordOp::Set).unwrap();
         let second = LogRecord::new("key", "second", RecordOp::Set).unwrap();
@@ -713,7 +696,7 @@ mod test_log_manager {
     #[test]
     fn it_omits_deleted_keys_from_generated_index() {
         let dir = get_dir();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         let set = LogRecord::new("key", "value", RecordOp::Set).unwrap();
         let del = LogRecord::new("key", "", RecordOp::Del).unwrap();
@@ -731,7 +714,7 @@ mod test_log_manager {
     fn it_fetches_records_by_log_index_and_pos() {
         let dir = get_dir();
         let records = create_records();
-        let mut manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE);
 
         for record in &records {
             manager.append(record).expect("Failed to append record");

@@ -34,9 +34,10 @@ impl FileReader {
 impl FileWriter {
 	fn open(path: &PathBuf) -> io::Result<Self>;
 	fn append_buf(&mut self, buf: &[u8]) -> io::Result<u64>;
-	fn write_all(&mut self, buf:&[u8]) -> io::Result<u64>;
 }
 ```
+
+`FileReader` must not cache the file size at open. The active log keeps growing after its reader has been opened, and the open file handle will see the appended bytes, so reads must rely on `read_exact_at` hitting EOF instead of checking bounds against a stale size captured at open time. `FileWriter` still keeps `size_in_bytes` updated on every append since `append` uses it to decide when to rotate.
 ### `LogFile`  rework
 
 There are 2 types of log files:
@@ -62,7 +63,17 @@ impl LogFileReader {
 }
 ```
 
-In the `LogManager` struct we'll replace the `inactive_logs: Vec<LogFile>` with `inactive_logs: RwLock<Vec<Arc<LogFileReader>>>`. We'll have to have a `RwLock` around it since we'll have to append new inactive logs to it as the active record gets filled up.
+#### New struct `LogCatalog`
+
+The active log reader and the inactive log readers need to be read together as a single snapshot, otherwise a read could see the new active log while the old active log is not yet in the inactive list (or the other way around). So we group them together in an immutable struct:
+```rust
+struct LogCatalog {
+	active_log_reader: Arc<LogFileReader>,
+	inactive_log_readers: Vec<Arc<LogFileReader>>
+}
+```
+
+In the `LogManager` struct we'll replace the `inactive_logs: Vec<LogFile>` with `catalog: RwLock<Arc<LogCatalog>>`. The lock only protects which `Arc<LogCatalog>` is currently installed, not its contents. Readers take the read lock, clone the `Arc` out of it and then do the scanning on the snapshot without holding the lock. A write never touches the catalog lock except when rotating, so it doesn't block reads. During rotation we build a new `LogCatalog` (cloning the `Vec` of `Arc`s and pushing the old active reader) and swap the whole `Arc` under the write lock. Readers that already hold the old snapshot stay valid, because the `Arc` keeps the old readers and their file handles alive and the rotated log file is read only from that point on.
 #### New struct `LogFileWriter`
 
 A new struct `LogFileWriter` will contain the write file handle for a log file
@@ -80,8 +91,10 @@ impl LogFileWriter {
 ```
 
 In the `LogManager` struct we'll replace the `active_log: LogFile` with 2 new fields:
-* `active_log_reader: Arc<LogFileReader>`
-* `active_log_writer: Arc<Mutex<LogFileWriter>>`
+* `catalog: RwLock<Arc<LogCatalog>>` (holds `active_log_reader` and `inactive_log_readers`)
+* `active_log_writer: Mutex<LogFileWriter>`
+
+The `Mutex` on the writer is only there to serialize writers (and rotations) against each other, normal appends don't touch the catalog lock at all, so reads can go through while a write is taking place. Rotation happens inside `append` while holding the writer lock: create the new log file along with its reader and writer, build a new `LogCatalog` with the old active reader appended to the inactive readers list, swap it in under the catalog write lock, start generating the hint file for the old active log and replace the writer. Since `append` is the only place that mutates the catalog and it's serialized by the writer `Mutex`, the snapshot taken before acquiring the catalog write lock can't have been changed by anybody else in the meantime. The lock order is always writer `Mutex` -> catalog lock, and read paths only take the catalog lock, so there is no deadlock.
 ### `HintFile` rework
 
 Apply the same rule of reader and writer separation for the hint files as well. Plus, the current implementation of the `HintFile` is very ugly imo. It must be cleaned up.
