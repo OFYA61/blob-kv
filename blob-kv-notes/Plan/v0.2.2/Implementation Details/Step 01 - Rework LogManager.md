@@ -90,7 +90,7 @@ Apply the same rule of reader and writer separation for the hint files as well. 
 This'll only be used when generating the index on startup.
 ```rust
 struct HintFileReader {
-	file: File,
+	file: FileReader,
 	index: usize
 }
 
