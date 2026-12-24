@@ -310,6 +310,33 @@ mod test {
     }
 
     #[test]
+    fn it_persists_deletion_across_reopen_when_hint_files_are_used() {
+        let dir = get_dir();
+        let mut engine = Engine::init(
+            EngineConfig::builder()
+                .data_dir(dir.path().to_path_buf())
+                .max_log_file_size(60)
+                .build(),
+        )
+        .expect("Failed to create engine");
+
+        engine.set("hello", "world").expect("Failed to set key");
+        assert!(engine.del("hello").expect("Failed to delete key"));
+        engine.set("other", "thing").expect("Failed to set key");
+
+        let log_dir = dir.path().join("logs");
+        wait_for_non_empty_file(&log_dir.join("000000.hint"));
+        wait_for_non_empty_file(&log_dir.join("000001.hint"));
+        drop(engine);
+
+        let engine = Engine::init(create_engine_config(&dir)).expect("Failed to reopen engine");
+        let hello = engine.get("hello").expect("Failed to get deleted key");
+        let other = engine.get("other").expect("Failed to get key");
+        assert_eq!(hello, None);
+        assert_eq!(other, Some("thing".to_string()));
+    }
+
+    #[test]
     fn it_fails_to_rebuild_index_when_a_record_is_corrupt() {
         let dir = get_dir();
         let path = get_log_path(&dir);

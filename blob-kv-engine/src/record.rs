@@ -167,13 +167,14 @@ impl LogRecord {
     }
 }
 
-const HINT_RECORD_HEADER_LENGTH: u32 = 16; // record length, file offset, and key length bytes
+const HINT_RECORD_HEADER_LENGTH: u32 = 17; // record length, operation, file offset, and key length bytes
 const HINT_RECORD_CHECKSUM_LENGTH: u32 = 4;
 const HINT_RECORD_MIN_LENGTH: u32 = HINT_RECORD_HEADER_LENGTH + HINT_RECORD_CHECKSUM_LENGTH;
 const HINT_RECORD_MAX_LENGTH: u32 = u32::MAX;
 
 /// Byte encode format:
 /// * record length (4 bytes)
+/// * operation (1 byte)
 /// * file offset (8 bytes)
 /// * key length (4 bytes)
 /// * key bytes (variable)
@@ -181,16 +182,15 @@ const HINT_RECORD_MAX_LENGTH: u32 = u32::MAX;
 ///
 /// The numbers are stored in little-endian format
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // TODO: Remove once hint file generation consumes this record
 pub struct HintRecord {
     pub key: String,
+    pub op: RecordOp,
     pub pos: u64,
 }
 
-#[allow(dead_code)] // TODO: Remove once hint file generation consumes this record
 impl HintRecord {
-    pub fn new(key: &str, pos: u64) -> Result<Self, RecordCreateError> {
-        tracing::debug!(key, pos, "Hint record create initiated");
+    pub fn new(key: &str, op: RecordOp, pos: u64) -> Result<Self, RecordCreateError> {
+        tracing::debug!(key, ?op, pos, "Hint record create initiated");
 
         if key.is_empty() {
             return Err(RecordCreateError::InvalidKey(key.to_string()));
@@ -204,9 +204,10 @@ impl HintRecord {
             });
         }
 
-        tracing::debug!(key, pos, "Hint record create finished");
+        tracing::debug!(key, ?op, pos, "Hint record create finished");
         Ok(Self {
             key: key.to_owned(),
+            op,
             pos,
         })
     }
@@ -225,6 +226,7 @@ impl HintRecord {
         let mut encoding = Vec::with_capacity(encoding_len as usize);
 
         encoding.extend_from_slice(&encoding_len.to_le_bytes());
+        encoding.push(self.op as u8);
         encoding.extend_from_slice(&self.pos.to_le_bytes());
         encoding.extend_from_slice(&key_len.to_le_bytes());
         encoding.extend_from_slice(key_bytes);
@@ -265,6 +267,11 @@ impl HintRecord {
                 });
             }
 
+            let op_byte =
+                u8::from_le_bytes(bytes[offset..offset + 1].try_into().unwrap_unchecked());
+            offset += 1;
+            let op = RecordOp::from(op_byte).map_err(|_| RecordDecodeError::InvalidOp(op_byte))?;
+
             let pos = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap_unchecked());
             offset += 8;
             let key_len =
@@ -294,8 +301,8 @@ impl HintRecord {
                 return Err(RecordDecodeError::ChecksumMismatch);
             }
 
-            tracing::debug!(key, pos, "Hint record decode finished");
-            Ok(HintRecord::new(&key, pos).unwrap_unchecked())
+            tracing::debug!(key, ?op, pos, "Hint record decode finished");
+            Ok(HintRecord::new(&key, op, pos).unwrap_unchecked())
         }
     }
 }

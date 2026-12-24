@@ -369,23 +369,30 @@ mod test_log_manager {
         )
     }
 
-    fn wait_for_hint_index(log_file: &LogFileReader, expected_entries: usize) -> IndexManager {
+    fn wait_for_hint_records(log_file: &LogFileReader, expected_entries: usize) -> HintRecords {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         loop {
             if let Ok(Some(hint_file)) = HintFileReader::open_for_log(log_file)
-                && let Ok(index) = hint_file.get_index()
-                && index.into_iter().count() == expected_entries
+                && let Ok(records) = hint_file.get_records()
+                && records.set_records.len() + records.del_records.len() == expected_entries
             {
-                return index;
+                return records;
             }
 
             assert!(
                 Instant::now() < deadline,
-                "Timed out waiting for hint file index"
+                "Timed out waiting for hint file records"
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn wait_for_hint_index(log_file: &LogFileReader, expected_entries: usize) -> IndexManager {
+        let records = wait_for_hint_records(log_file, expected_entries);
+        let mut index = IndexManager::new();
+        records.merge_into(&mut index);
+        index
     }
 
     fn flip_byte(path: &Path, position: u64) {
@@ -434,6 +441,136 @@ mod test_log_manager {
             0,
             LOG_FILE_HEADER_LENGTH as u64 + first.encoded_size(),
         );
+    }
+
+    #[test]
+    fn it_keeps_latest_set_record_for_duplicate_keys_in_hint_file() {
+        let dir = get_dir();
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+
+        let first = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let second = LogRecord::new("hello", "mars", RecordOp::Set).unwrap();
+        let trigger = LogRecord::new("trigger", "value", RecordOp::Set).unwrap();
+
+        manager
+            .append(&first)
+            .expect("Failed to append first record");
+        manager
+            .append(&second)
+            .expect("Failed to append second record");
+        manager
+            .append(&trigger)
+            .expect("Failed to append trigger record");
+
+        let log_file = inactive_log_reader(&manager, 0);
+        let records = wait_for_hint_records(&log_file, 1);
+
+        assert!(records.del_records.is_empty());
+        let entry = records
+            .set_records
+            .get("hello")
+            .expect("Failed to find SET record in hint file");
+        assert_eq!(entry.log_index, 0);
+        assert_eq!(
+            entry.pos,
+            LOG_FILE_HEADER_LENGTH as u64 + first.encoded_size()
+        );
+    }
+
+    #[test]
+    fn it_stores_del_record_for_deleted_key_in_hint_file() {
+        let dir = get_dir();
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+
+        let set = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let del = LogRecord::new("hello", "", RecordOp::Del).unwrap();
+        let trigger = LogRecord::new("trigger", "value", RecordOp::Set).unwrap();
+
+        manager.append(&set).expect("Failed to append SET record");
+        manager.append(&del).expect("Failed to append DEL record");
+        manager
+            .append(&trigger)
+            .expect("Failed to append trigger record");
+
+        let log_file = inactive_log_reader(&manager, 0);
+        let records = wait_for_hint_records(&log_file, 1);
+
+        assert!(records.set_records.is_empty());
+        let entry = records
+            .del_records
+            .get("hello")
+            .expect("Failed to find DEL record in hint file");
+        assert_eq!(entry.log_index, 0);
+        assert_eq!(
+            entry.pos,
+            LOG_FILE_HEADER_LENGTH as u64 + set.encoded_size()
+        );
+    }
+
+    #[test]
+    fn it_stores_set_record_when_key_is_set_after_delete_in_hint_file() {
+        let dir = get_dir();
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+
+        let del = LogRecord::new("hello", "", RecordOp::Del).unwrap();
+        let set = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let trigger = LogRecord::new("trigger", "value", RecordOp::Set).unwrap();
+
+        manager.append(&del).expect("Failed to append DEL record");
+        manager.append(&set).expect("Failed to append SET record");
+        manager
+            .append(&trigger)
+            .expect("Failed to append trigger record");
+
+        let log_file = inactive_log_reader(&manager, 0);
+        let records = wait_for_hint_records(&log_file, 1);
+
+        assert!(records.del_records.is_empty());
+        let entry = records
+            .set_records
+            .get("hello")
+            .expect("Failed to find SET record in hint file");
+        assert_eq!(entry.log_index, 0);
+        assert_eq!(
+            entry.pos,
+            LOG_FILE_HEADER_LENGTH as u64 + del.encoded_size()
+        );
+    }
+
+    #[test]
+    fn it_removes_key_deleted_in_later_hint_file_when_generating_index() {
+        let dir = get_dir();
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+
+        let hello = LogRecord::new("hello", "world", RecordOp::Set).unwrap();
+        let other = LogRecord::new("other", "thing", RecordOp::Set).unwrap();
+        let gamma = LogRecord::new("gamma", "three", RecordOp::Set).unwrap();
+        let del = LogRecord::new("hello", "", RecordOp::Del).unwrap();
+        let delta = LogRecord::new("delta", "four", RecordOp::Set).unwrap();
+
+        for record in [&hello, &other, &gamma, &del, &delta] {
+            manager.append(record).expect("Failed to append record");
+        }
+
+        let first_log = inactive_log_reader(&manager, 0);
+        wait_for_hint_records(&first_log, 2);
+        let second_log = inactive_log_reader(&manager, 1);
+        let second_records = wait_for_hint_records(&second_log, 2);
+        assert!(second_records.del_records.contains_key("hello"));
+        drop(manager);
+
+        let manager = create_manager(&dir, MAX_LOG_FILE_SIZE_FOR_HINT);
+        let index = manager.generate_index().expect("Failed to generate index");
+
+        assert!(index.get("hello").is_none());
+        assert_index_entry(
+            &index,
+            "other",
+            0,
+            LOG_FILE_HEADER_LENGTH as u64 + hello.encoded_size(),
+        );
+        assert_index_entry(&index, "gamma", 1, LOG_FILE_HEADER_LENGTH as u64);
+        assert_index_entry(&index, "delta", 2, LOG_FILE_HEADER_LENGTH as u64);
     }
 
     #[test]

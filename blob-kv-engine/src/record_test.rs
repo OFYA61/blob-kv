@@ -186,30 +186,38 @@ mod test_hint_record {
 
     /// Encoding for
     /// ```
-    /// HintRecord::new("Hello", 16);
+    /// HintRecord::new("Hello", RecordOp::Set, 16);
     /// ```
-    const ENCODING: [u8; 25] = [
-        25, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 72, 101, 108, 108, 111, 34, 255, 253, 220,
+    const ENCODING: [u8; 26] = [
+        26, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 72, 101, 108, 108, 111, 140, 182, 248,
+        250,
     ];
     const INVALID_UTF8: [u8; 2] = [0xFF, 0xFE];
 
     #[test]
     fn it_does_not_create_record_with_empty_key() {
         assert_eq!(
-            HintRecord::new("", 16),
+            HintRecord::new("", RecordOp::Set, 16),
             Err(RecordCreateError::InvalidKey("".to_string()))
         );
     }
 
     #[test]
     fn it_encodes() {
-        let record = HintRecord::new("Hello", 16).unwrap();
+        let record = HintRecord::new("Hello", RecordOp::Set, 16).unwrap();
         assert_eq!(record.encode().as_slice(), ENCODING);
     }
 
     #[test]
     fn it_encodes_and_decodes() {
-        let record = HintRecord::new("Hello", 16).unwrap();
+        let record = HintRecord::new("Hello", RecordOp::Set, 16).unwrap();
+        let decoded_record = HintRecord::decode(&record.encode()).unwrap();
+        assert_eq!(decoded_record, record);
+    }
+
+    #[test]
+    fn it_encodes_and_decodes_del_record() {
+        let record = HintRecord::new("Hello", RecordOp::Del, 16).unwrap();
         let decoded_record = HintRecord::decode(&record.encode()).unwrap();
         assert_eq!(decoded_record, record);
     }
@@ -217,7 +225,7 @@ mod test_hint_record {
     #[test]
     fn it_decodes() {
         let decoded_record = HintRecord::decode(&ENCODING).unwrap();
-        let expected_record = HintRecord::new("Hello", 16).unwrap();
+        let expected_record = HintRecord::new("Hello", RecordOp::Set, 16).unwrap();
         assert_eq!(decoded_record, expected_record);
     }
 
@@ -229,9 +237,9 @@ mod test_hint_record {
         );
         assert_eq!(
             HintRecord::decode(&[
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ]),
-            Err(RecordDecodeError::RecordSizeTooLow(19))
+            Err(RecordDecodeError::RecordSizeTooLow(20))
         );
     }
 
@@ -249,13 +257,23 @@ mod test_hint_record {
     }
 
     #[test]
+    fn it_does_not_decode_when_op_is_invalid() {
+        let mut encoding = ENCODING;
+        encoding[4] = 99; // Set invalid op
+        assert_eq!(
+            HintRecord::decode(&encoding),
+            Err(RecordDecodeError::InvalidOp(99))
+        );
+    }
+
+    #[test]
     fn it_does_not_decode_when_key_is_empty() {
         let mut encoding = ENCODING;
         // Set key length to 0
-        encoding[12] = 0;
         encoding[13] = 0;
         encoding[14] = 0;
         encoding[15] = 0;
+        encoding[16] = 0;
         assert_eq!(
             HintRecord::decode(&encoding),
             Err(RecordDecodeError::InvalidKey)
@@ -265,7 +283,7 @@ mod test_hint_record {
     #[test]
     fn it_does_not_decode_when_key_length_is_less_then_expected() {
         let mut encoding = ENCODING;
-        encoding[12] -= 1;
+        encoding[13] -= 1;
         assert_eq!(
             HintRecord::decode(&encoding),
             Err(RecordDecodeError::LengthMismatch {
@@ -278,7 +296,7 @@ mod test_hint_record {
     #[test]
     fn it_does_not_decode_when_key_length_is_more_then_expected() {
         let mut encoding = ENCODING;
-        encoding[12] += 1;
+        encoding[13] += 1;
         assert_eq!(
             HintRecord::decode(&encoding),
             Err(RecordDecodeError::LengthMismatch {
@@ -292,8 +310,8 @@ mod test_hint_record {
     fn it_does_not_decode_when_key_is_invalid_utf8_bytes() {
         let mut encoding = ENCODING;
         // Make first 2 bytes of the key invalid UTF8
-        encoding[16] = INVALID_UTF8[0];
-        encoding[17] = INVALID_UTF8[1];
+        encoding[17] = INVALID_UTF8[0];
+        encoding[18] = INVALID_UTF8[1];
         assert_matches!(
             HintRecord::decode(&encoding),
             Err(RecordDecodeError::InvalidKeyBytes(_))
@@ -304,7 +322,7 @@ mod test_hint_record {
     fn it_does_not_decode_when_checksum_is_wrong() {
         let mut encoding = ENCODING;
         // Modify checksum to something else
-        encoding[24] = 0;
+        encoding[25] = 0;
         assert_eq!(
             HintRecord::decode(&encoding),
             Err(RecordDecodeError::ChecksumMismatch)
