@@ -117,7 +117,6 @@ cargo test --release --workspace
 
 This is a side project that is being built for learning purposes, thus the following features are missing for the time being:
 * no authentication
-* no encryption/TLS
 * no replication
 * no automatic log compaction
 * no concurrent write support
