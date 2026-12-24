@@ -76,23 +76,22 @@ impl HintFileReader {
 
 `get_records` reads every `HintRecord` from the hint file and inserts it into a `HintRecords` value using `self.index` and `record.pos`. If a malformed hint file contains multiple records for the same key, the last record wins.
 
-### `LogFileReader` scanning changes
+### Building `HintRecords` from a log file
 
-Split the log scan into a reusable method that builds `HintRecords`:
+Add a constructor to `HintRecords` that builds the hint records from a log file:
 
 ```rust
-impl LogFileReader {
-	fn populate_index(&self, index: &mut IndexManager, skip_hint_file: bool) -> Result<(), RecordScanError>;
-	fn scan_hint_records(&self) -> Result<HintRecords, RecordScanError>;
+impl HintRecords {
+	fn from_log_reader(log_reader: &LogFileReader) -> Result<Self, RecordScanError>;
 }
 ```
 
-`scan_hint_records` scans the log file records in order and calls `HintRecords::insert` for each `Set` or `Del` record, preserving the existing decode failure handling. This guarantees a hint file always contains exactly the final `SET` or `DEL` record for every key in that log file.
+`from_log_reader` scans the log file records in order and calls `HintRecords::insert` for each `Set` or `Del` record, preserving the existing decode failure handling. This guarantees a hint file always contains exactly the final `SET` or `DEL` record for every key in that log file.
 
-`populate_index` then becomes:
+`LogFileReader` keeps its existing log scanning logic. Its `populate_index` only changes where the hint file is involved:
 
 1. When a hint file exists and can be read, call `get_records()` and `hint_records.merge_into(index)`.
-2. If there is no hint file or reading it fails, call `scan_hint_records()` and `hint_records.merge_into(index)` instead of updating the index directly during the scan.
+2. If there is no hint file or reading it fails, scan the log file directly into the index as before.
 
 Since inactive log files are processed in ascending log order and the active log is processed last, a `DEL` record in a newer hint file removes a key added by an older hint file, and a `SET` record in a newer hint file overwrites an older `SET` or `DEL`.
 
@@ -106,7 +105,7 @@ Update `generate_hint_file_for_log` to use `HintRecords`:
 
 1. Open a log file reader.
 2. Open a file writer at the pending hint file path.
-3. Call `log_reader.scan_hint_records()` to get the final `SET` and `DEL` records for the log file.
+3. Call `HintRecords::from_log_reader(&log_reader)` to get the final `SET` and `DEL` records for the log file.
 4. Write one `HintRecord` for every entry in `set_records` and `del_records`, with the matching operation.
 5. Sync the hint file and rename it to its final name.
 6. If any error happened, remove the pending hint file.

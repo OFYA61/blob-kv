@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Seek, Write},
     os::unix::fs::FileExt,
@@ -152,7 +153,6 @@ impl LogManager {
 
         let mut index_manager = IndexManager::new();
 
-        // TODO: don't panic if getting lock for read fails
         let catalog = self.catalog.read().unwrap();
         let inactive_log_readers = &catalog.inactive_log_readers;
 
@@ -226,9 +226,7 @@ impl LogManager {
                 Ok(reader) => Arc::new(reader),
                 Err(err) => {
                     drop(new_writer);
-                    if !path_existed
-                        && let Err(err) = fs::remove_file(&path)
-                    {
+                    if !path_existed && let Err(err) = fs::remove_file(&path) {
                         tracing::error!(
                             path = path.to_str(),
                             ?err,
@@ -287,12 +285,12 @@ impl LogFileReader {
 
         if !skip_hint_file {
             match HintFileReader::open_for_log(self) {
-                Ok(Some(file)) => match file.get_index() {
-                    Ok(hint_index) => {
-                        index.merge(hint_index);
+                Ok(Some(file)) => match file.get_records() {
+                    Ok(hint_records) => {
+                        hint_records.merge_into(index);
                         tracing::info!(
                             log = ?self.file.path,
-                            "Got index from hint file generated for the log"
+                            "Got records from hint file generated for the log"
                         );
                         return Ok(());
                     }
@@ -300,7 +298,7 @@ impl LogFileReader {
                         tracing::error!(
                             log = ?self.file.path,
                             ?err,
-                            "Error while reading index from hint file, falling back to reading it from the log file"
+                            "Error while reading records from hint file, falling back to reading it from the log file"
                         );
                     }
                 },
@@ -460,6 +458,88 @@ fn verify_log_file_header(path: &Path) -> Result<(), LogFileHeaderError> {
     Ok(())
 }
 
+struct HintRecords {
+    set_records: HashMap<String, IndexEntry>,
+    del_records: HashMap<String, IndexEntry>,
+}
+
+impl HintRecords {
+    fn new() -> Self {
+        Self {
+            set_records: HashMap::new(),
+            del_records: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, record: HintRecord, log_index: usize) {
+        let entry = IndexEntry::new(log_index, record.pos);
+        match record.op {
+            RecordOp::Set => {
+                self.del_records.remove(&record.key);
+                self.set_records.insert(record.key, entry);
+            }
+            RecordOp::Del => {
+                self.set_records.remove(&record.key);
+                self.del_records.insert(record.key, entry);
+            }
+        }
+    }
+
+    fn merge_into(&self, index: &mut IndexManager) {
+        for key in self.del_records.keys() {
+            index.del(key);
+        }
+        for (key, entry) in &self.set_records {
+            index.add(key, *entry);
+        }
+    }
+
+    fn from_log_reader(log_reader: &LogFileReader) -> Result<Self, RecordScanError> {
+        let file_size = log_reader.file.file.metadata()?.len();
+        let mut offset = LOG_FILE_HEADER_LENGTH as u64;
+        let mut hint_records = Self::new();
+        let mut decode_failures = Vec::new();
+
+        while offset < file_size {
+            let bytes = log_reader.file.scan_record_bytes_at(offset)?;
+            let record = match LogRecord::decode(&bytes) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::error!(
+                        offset,
+                        len = bytes.len(),
+                        "Failed to decode record with error={:?}",
+                        err
+                    );
+                    decode_failures.push(RecordDecodeFailure {
+                        position: offset,
+                        error: err,
+                    });
+                    offset += bytes.len() as u64;
+                    continue;
+                }
+            };
+
+            hint_records.insert(
+                HintRecord {
+                    key: record.key,
+                    op: record.op,
+                    pos: offset,
+                },
+                log_reader.index,
+            );
+            offset += bytes.len() as u64;
+        }
+
+        // TODO: consider if a full on failure makes sense if there are corrupt records
+        if !decode_failures.is_empty() {
+            return Err(RecordScanError::DecodingFailures(decode_failures));
+        }
+
+        Ok(hint_records)
+    }
+}
+
 #[derive(Debug)]
 struct HintFileReader {
     file: FileReader,
@@ -477,8 +557,8 @@ impl HintFileReader {
         Ok(Some(Self { file, index }))
     }
 
-    fn get_index(&self) -> Result<IndexManager, RecordScanError> {
-        let mut index = IndexManager::new();
+    fn get_records(&self) -> Result<HintRecords, RecordScanError> {
+        let mut records = HintRecords::new();
 
         let file_size = self.file.size_in_bytes()?;
         let mut offset = 0;
@@ -486,11 +566,11 @@ impl HintFileReader {
             let bytes = self.file.scan_record_bytes_at(offset)?;
             let record = HintRecord::decode(&bytes)?;
 
-            index.add(&record.key, IndexEntry::new(self.index, record.pos));
+            records.insert(record, self.index);
             offset += bytes.len() as u64;
         }
 
-        Ok(index)
+        Ok(records)
     }
 }
 
@@ -539,23 +619,32 @@ fn generate_hint_file_for_log(rotated_log: &LogFileReader) {
         };
 
         let result = move || -> Result<(), ()> {
-            // FIX: this ignores deletion being made, so a value which was deleted on this log but
-            // was present on a previous hint file will be present on startup because of this.
-            // Consider adding deletion tombstones on hint files.
-            let mut index = IndexManager::new();
-            if let Err(err) = log_reader.populate_index(&mut index, true) {
-                tracing::error!(
-                    ?err,
-                    "Failed to read index from log file for hint file generation"
-                );
-                return Err(());
-            }
+            let hint_records = match HintRecords::from_log_reader(&log_reader) {
+                Ok(records) => records,
+                Err(err) => {
+                    tracing::error!(
+                        ?err,
+                        "Failed to read records from log file for hint file generation"
+                    );
+                    return Err(());
+                }
+            };
 
-            for (key, entry) in &index {
-                let record = match HintRecord::new(key, entry.pos) {
+            for (key, entry, op) in hint_records
+                .set_records
+                .iter()
+                .map(|(key, entry)| (key, entry, RecordOp::Set))
+                .chain(
+                    hint_records
+                        .del_records
+                        .iter()
+                        .map(|(key, entry)| (key, entry, RecordOp::Del)),
+                )
+            {
+                let record = match HintRecord::new(key, op, entry.pos) {
                     Ok(r) => r,
                     Err(err) => {
-                        tracing::error!(?err, key, entry.pos, "Failed to create HintRecord");
+                        tracing::error!(?err, key, ?op, entry.pos, "Failed to create HintRecord");
                         return Err(());
                     }
                 };
